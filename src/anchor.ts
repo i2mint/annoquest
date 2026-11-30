@@ -133,12 +133,15 @@ function contextScore(text: string, start: number, end: number, q: Quote): numbe
   return s;
 }
 
-/**
- * Find a quote in an index. Ambiguous means several equally good places and no
- * context to choose: the caller should lengthen the prefix or suffix.
- */
-export function findQuote(index: TextIndex, quote: Quote, { minQuality = 0.75 } = {}): FindResult {
-  const { text } = index;
+export interface FindOptions {
+  /** Fall back to approximate matching when the quote does not occur verbatim. Default: true for an index (the DOM anchorer), false for a plain string. */
+  fuzzy?: boolean;
+  /** The lowest similarity (0 to 1) an approximate match may have. Default 0.75. */
+  minQuality?: number;
+}
+
+/** The core: find a quote in already-folded text. Offsets are into `text`. */
+function findInFolded(text: string, quote: Quote, { fuzzy = true, minQuality = 0.75 }: FindOptions = {}): FindResult {
   const exact = normalizeText(quote.exact);
   if (!exact) return { ok: false, reason: 'not-found', candidates: 0 };
   const hits: number[] = [];
@@ -155,6 +158,7 @@ export function findQuote(index: TextIndex, quote: Quote, { minQuality = 0.75 } 
     if (h !== undefined) return { ok: true, match: { start: h, end: h + exact.length, how: 'exact', score: 1 } };
     return { ok: false, reason: 'ambiguous', candidates: hits.length };
   }
+  if (!fuzzy) return { ok: false, reason: 'not-found', candidates: 0 };
   // Approximate: the document changed since the quote was taken.
   const maxErrors = Math.min(256, Math.floor(exact.length * (1 - minQuality)));
   const found = search(text, exact, maxErrors);
@@ -171,6 +175,46 @@ export function findQuote(index: TextIndex, quote: Quote, { minQuality = 0.75 } 
     return { ok: false, reason: 'ambiguous', candidates: best.length };
   }
   return { ok: true, match: { start: top.m.start, end: top.m.end, how: 'fuzzy', score: top.q } };
+}
+
+/** Fold a string like `normalizeText`, remembering for each folded char where it came from. */
+function foldWithMap(s: string): { folded: string; origin: number[] } {
+  let folded = '';
+  const origin: number[] = [];
+  let prevSpace = true;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (isSpace(ch)) {
+      if (prevSpace) continue;
+      folded += ' ';
+      prevSpace = true;
+    } else {
+      folded += FOLD[ch] ?? ch;
+      prevSpace = false;
+    }
+    origin.push(i);
+  }
+  return { folded, origin };
+}
+
+/**
+ * Find a quote in a plain string, no DOM: the range of the occurrence the selector means.
+ * The text is folded for matching (whitespace collapsed, typographic quotes and dashes
+ * flattened) but the returned `start`/`end` are offsets into the string you passed.
+ * Several occurrences are told apart by `prefix` and `suffix`; when they cannot be, the
+ * answer is `ambiguous`, never the first one. Exact matching only, unless `fuzzy: true`.
+ */
+export function findQuote(text: string, quote: Quote, options?: FindOptions): FindResult;
+/** Find a quote in a DOM text index: exact first, then approximate (set `fuzzy: false` to stop at exact). */
+export function findQuote(index: TextIndex, quote: Quote, options?: FindOptions): FindResult;
+export function findQuote(source: string | TextIndex, quote: Quote, options: FindOptions = {}): FindResult {
+  if (typeof source !== 'string') return findInFolded(source.text, quote, options);
+  const { folded, origin } = foldWithMap(source);
+  const r = findInFolded(folded, quote, { fuzzy: false, ...options });
+  if (!r.ok) return r;
+  const { start, end } = r.match;
+  // `end` is exclusive: map the last char, then step past it in the original.
+  return { ok: true, match: { ...r.match, start: origin[start]!, end: end > start ? origin[end - 1]! + 1 : origin[start] ?? source.length } };
 }
 
 /** A DOM range over a match. */

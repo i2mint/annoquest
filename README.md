@@ -133,7 +133,7 @@ ANNOQUEST_IDENTITY_HEADER=X-Forwarded-User uvicorn annoquest_server:mk_app --fac
 
 ## The anchoring core alone
 
-`annoquest/anchor` is the part that finds a passage again after the page changed, with nothing else attached (no zod, no zip, no DOM library): `indexText(root)` indexes the text under an element, `describeQuote(index, start, end)` turns a span into a quote with enough context to be unique, `findQuote(index, quote)` finds it (exactly, then approximately), `positionOf` and `matchToRange` convert between DOM points and index positions. A page that highlights passages of its own can use it without the request machinery.
+`annoquest/anchor` is the part that finds a passage again after the page changed, with nothing else attached (no zod, no zip, no DOM library): `indexText(root)` indexes the text under an element, `describeQuote(index, start, end)` turns a span into a quote with enough context to be unique, `findQuote(index, quote)` finds it (exactly, then approximately); `findQuote(text, quote)` does the same on a plain string with no DOM (exact by default, `{ fuzzy: true }` for approximate), returning offsets into your string, or `ambiguous` when the prefix and suffix cannot single out one occurrence, `positionOf` and `matchToRange` convert between DOM points and index positions. A page that highlights passages of its own can use it without the request machinery.
 
 ```ts
 import { indexText, describeQuote, findQuote, matchToRange, positionOf } from 'annoquest/anchor';

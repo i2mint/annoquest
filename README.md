@@ -147,6 +147,16 @@ const found = findQuote(now, quote);
 if (found.ok) CSS.highlights.set('kept', new Highlight(matchToRange(now, found.match, document)));
 ```
 
+## Open a static page on a highlighted passage
+
+A page in a sandboxed frame (no storage, no fetch, no modules) cannot use browser text fragments, which do not activate inside iframes. Add one classic script and the page opens on the passage its URL hash names, scrolled into view, with a small dismissible banner:
+
+```html
+<script src="highlight-on-hash.js"></script>   <!-- from annoquest/highlight-on-hash.js, about 8 KB, no dependencies -->
+```
+
+The hash is `#p=<element id>&q=<exact>&pre=<prefix>&suf=<suffix>&n=<occurrence>&from=<label>` (values URI-encoded), or a bare `#<element id>`. `p` scopes the search to that element, `from` labels the banner, and the page re-applies on `hashchange`. From code, `annoquest/highlight` has `parseHash`, `buildHash`, `highlightTarget(document, target)`, `clearHighlight` and `installHighlightOnHash(window)`; `annoquest/anchor.iife.js` is the anchoring core alone as a classic script (global `AQ`). Nothing in the format knows who links to the page.
+
 ## For agents
 
 `skills/annoquest/SKILL.md` is the procedure for building a request (pick items, anchor them, choose response types, check, deliver, collect). Install it with `gh skill install i2mint/annoquest annoquest`, or read [llms.txt](llms.txt).

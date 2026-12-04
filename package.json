@@ -30,10 +30,25 @@
         "default": "./dist/anchor.cjs"
       }
     },
+    "./highlight": {
+      "import": {
+        "types": "./dist/highlight.d.ts",
+        "default": "./dist/highlight.js"
+      },
+      "require": {
+        "types": "./dist/highlight.d.cts",
+        "default": "./dist/highlight.cjs"
+      }
+    },
+    "./anchor.iife.js": "./dist/anchor.iife.js",
+    "./highlight-on-hash.js": "./dist/highlight-on-hash.js",
     "./viewer.html": "./dist/viewer.html",
     "./package.json": "./package.json"
   },
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/highlight-on-hash.js",
+    "./dist/*.iife.js"
+  ],
   "publishConfig": {
     "access": "public"
   },

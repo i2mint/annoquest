@@ -149,3 +149,24 @@ describe('the classic script', () => {
     expect(AQ.findQuote(AQ.indexText(dom.window.document.body), { exact: 'x' }).ok).toBe(true);
   });
 });
+
+describe('bareId: false', () => {
+  it('leaves a bare #id to the browser, but still highlights a quote or a labelled link', () => {
+    const doc = page();
+    expect(highlightTarget(doc, parseHash('#s1'), { bareId: false })).toEqual({ status: 'none' });
+    expect(doc.getElementById('s1')!.hasAttribute('data-aq-hl')).toBe(false);
+    expect(highlightTarget(doc, parseHash('#p=s1&q=lazy%20dog'), { bareId: false }).status).toBe('passage');
+    expect(highlightTarget(doc, parseHash('#s1'), {}).status).toBe('element');
+  });
+});
+
+describe('the classic script options', () => {
+  it.skipIf(!existsSync('dist/highlight-on-hash.js'))('data-bare-id="false" on the script tag stops a bare #id being tinted', async () => {
+    const dom = new JSDOM(`<p id="a">x</p><script data-bare-id="false">${readFileSync('dist/highlight-on-hash.js', 'utf8')}</script>`, { url: 'https://example.test/#a', runScripts: 'dangerously' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dom.window.document.getElementById('a')!.hasAttribute('data-aq-hl')).toBe(false);
+    const on = new JSDOM(`<p id="a">x</p><script>${readFileSync('dist/highlight-on-hash.js', 'utf8')}</script>`, { url: 'https://example.test/#a', runScripts: 'dangerously' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(on.window.document.getElementById('a')!.hasAttribute('data-aq-hl')).toBe(true);
+  });
+});

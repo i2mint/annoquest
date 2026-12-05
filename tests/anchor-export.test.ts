@@ -48,3 +48,18 @@ describe('the anchor subpath', () => {
     }
   });
 });
+
+describe('ligatures in a DOM index', () => {
+  it('expands a ligature in the index and maps each letter back to its node offset', () => {
+    const { document } = parseHTML('<main><p>The ﬁnal oﬃce.</p></main>');
+    const index = anchor.indexText(document.querySelector('main')!);
+    expect(index.text.trim()).toBe('The final office.');
+    const r = anchor.findQuote(index, { exact: 'final office' });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // linkedom has no Range: read the source offsets the range would span off the index maps.
+    const { start, end } = r.match;
+    const data = index.nodes[index.nodeOf[start]!]!.data;
+    expect(data.slice(index.offsetOf[start]!, index.offsetOf[end - 1]! + 1)).toBe('ﬁnal oﬃce');
+  });
+});

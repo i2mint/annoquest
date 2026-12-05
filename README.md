@@ -133,7 +133,14 @@ ANNOQUEST_IDENTITY_HEADER=X-Forwarded-User uvicorn annoquest_server:mk_app --fac
 
 ## The anchoring core alone
 
-`annoquest/anchor` is the part that finds a passage again after the page changed, with nothing else attached (no zod, no zip, no DOM library): `indexText(root)` indexes the text under an element, `describeQuote(index, start, end)` turns a span into a quote with enough context to be unique, `findQuote(index, quote)` finds it (exactly, then approximately); `findQuote(text, quote)` does the same on a plain string with no DOM (exact by default, `{ fuzzy: true }` for approximate), returning offsets into your string, or `ambiguous` when the prefix and suffix cannot single out one occurrence, `positionOf` and `matchToRange` convert between DOM points and index positions. A page that highlights passages of its own can use it without the request machinery.
+`annoquest/anchor` is the part that finds a passage again after the page changed, with nothing else attached (no zod, no zip, no DOM library): `indexText(root)` indexes the text under an element, `describeQuote(index, start, end)` turns a span into a quote with enough context to be unique, `findQuote(index, quote)` finds it (exactly, then approximately); `findQuote(text, quote)` does the same on a plain string with no DOM (exact by default, `{ fuzzy: true }` for approximate), returning offsets into your string, or `ambiguous` when the prefix and suffix cannot single out one occurrence, `positionOf` and `matchToRange` convert between DOM points and index positions.
+
+- Folding expands ligatures (`ﬁ` matches `fi`); `fold(text)` returns the folded text with an `origin` map from each folded char back to your source offset.
+- `candidates(text, quote, { spaceless, fuzzy, context })` returns every place a quote could be, each with its surrounding text, without choosing, so a caller can decide between repeats with its own evidence or report them as ambiguous.
+- `{ spaceless: true }` (on `findQuote` and `candidates`) also matches with spaces ignored, so `FIELD NOTES` finds a letter-spaced `F I E L D  N O T E S`.
+- Ligature folding changes `passageHash` for passages that contain a ligature.
+
+A page that highlights passages of its own can use it without the request machinery.
 
 ```ts
 import { indexText, describeQuote, findQuote, matchToRange, positionOf } from 'annoquest/anchor';

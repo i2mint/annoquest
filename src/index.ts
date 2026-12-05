@@ -22,6 +22,8 @@ export {
   normalizeText,
   indexText,
   findQuote,
+  candidates,
+  fold,
   matchToRange,
   positionOf,
   describeQuote,
@@ -31,6 +33,10 @@ export {
   type IndexOptions,
   type Match,
   type FindResult,
+  type FindOptions,
+  type Candidate,
+  type CandidateOptions,
+  type Folded,
 } from './anchor';
 export { createRequest, parseRequest, checkRequest, checkItem, newId, docOf, itemHash, diffRequests, type CreateInput, type CheckReport, type ItemCheck, type RevisionDiff } from './request';
 export { encodePayload, decodePayload, requestLink, specLink, replyLink, readLink, linkTier } from './link';

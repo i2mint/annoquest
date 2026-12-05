@@ -78,7 +78,7 @@ export interface ItemCheck {
   item: string;
   ok: boolean;
   /** `exact` | `fuzzy` | `section` (no quote) | `none` (no target). */
-  how?: 'exact' | 'fuzzy' | 'section' | 'none';
+  how?: 'exact' | 'spaceless' | 'fuzzy' | 'section' | 'none';
   problem?: string;
   passage?: string;
   passageHash?: string;

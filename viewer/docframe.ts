@@ -17,7 +17,7 @@ export interface Anchored {
   passage?: string;
   passageHash?: string;
   /** `section` when only the section was found (no quote, or the quote is gone). */
-  how: 'exact' | 'fuzzy' | 'section' | 'missing' | 'none';
+  how: 'exact' | 'spaceless' | 'fuzzy' | 'section' | 'missing' | 'none';
   sectionLabel?: string;
 }
 

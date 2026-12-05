@@ -19,28 +19,20 @@ const BLOCK = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'ASIDE', 'HEADER', 'FOO
 const TEXT_NODE = 3;
 const ELEMENT_NODE = 1;
 
-// One char in, one char out, so offsets survive folding.
+// One char in, one or more out (a ligature expands). Offsets survive folding because
+// every folded char remembers its source char: see `fold`, and `indexText`'s node maps.
 const FOLD: Record<string, string> = {
   '‘': "'", '’': "'", '‚': "'", 'ʼ': "'", '′': "'",
   '“': '"', '”': '"', '„': '"', '″': '"',
   '‐': '-', '‑': '-', '‒': '-', '–': '-', '—': '-', '−': '-',
+  // Ligatures kept by PDF text layers, where a reader types two or three letters.
+  'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st',
 };
 const isSpace = (c: string) => /\s| | | | /.test(c);
 
 /** Fold a string the way the index folds document text. */
 export function normalizeText(s: string): string {
-  let out = '';
-  let prevSpace = true;
-  for (const ch of s) {
-    if (isSpace(ch)) {
-      if (!prevSpace) out += ' ';
-      prevSpace = true;
-    } else {
-      out += FOLD[ch] ?? ch;
-      prevSpace = false;
-    }
-  }
-  return out.trimEnd();
+  return fold(s).text.trimEnd();
 }
 
 export interface TextIndex {
@@ -92,8 +84,10 @@ export function indexText(root: Node, { skip }: IndexOptions = {}): TextIndex {
           text += FOLD[ch] ?? ch;
           prevSpace = false;
         }
-        nodeOf.push(ni);
-        offsetOf.push(i);
+        for (let k = nodeOf.length; k < text.length; k++) {
+          nodeOf.push(ni);
+          offsetOf.push(i);
+        }
       }
     }
   };
@@ -104,8 +98,8 @@ export function indexText(root: Node, { skip }: IndexOptions = {}): TextIndex {
 export interface Match {
   start: number;
   end: number;
-  /** `exact`: the quote occurs verbatim (after folding); `fuzzy`: approximately. */
-  how: 'exact' | 'fuzzy';
+  /** `exact`: the quote occurs verbatim (after folding); `spaceless`: only when spaces are ignored; `fuzzy`: approximately. */
+  how: 'exact' | 'spaceless' | 'fuzzy';
   score: number;
 }
 
@@ -138,24 +132,52 @@ export interface FindOptions {
   fuzzy?: boolean;
   /** The lowest similarity (0 to 1) an approximate match may have. Default 0.75. */
   minQuality?: number;
+  /**
+   * When the quote does not occur verbatim, also try it with spaces ignored on both sides,
+   * so `FIELD NOTES` finds a letter-spaced `F I E L D  N O T E S`. Tried before approximate
+   * matching. Word boundaries are ignored too (`therapist` matches `the rapist`), so use it
+   * for text known to be letter-spaced. Default false.
+   */
+  spaceless?: boolean;
+}
+
+/** The literal occurrences of a folded quote: verbatim, else (if asked) with spaces ignored. Ranges into `text`. */
+function literalHits(text: string, exact: string, spaceless: boolean): { start: number; end: number; how: 'exact' | 'spaceless' }[] {
+  const hits: { start: number; end: number; how: 'exact' | 'spaceless' }[] = [];
+  for (let i = text.indexOf(exact); i !== -1; i = text.indexOf(exact, i + 1)) hits.push({ start: i, end: i + exact.length, how: 'exact' });
+  if (hits.length || !spaceless) return hits;
+  const q = exact.replace(/ /g, '');
+  if (!q) return hits;
+  let stripped = '';
+  const origin: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === ' ') continue;
+    stripped += text[i];
+    origin.push(i);
+  }
+  for (let i = stripped.indexOf(q); i !== -1; i = stripped.indexOf(q, i + 1)) {
+    hits.push({ start: origin[i]!, end: origin[i + q.length - 1]! + 1, how: 'spaceless' });
+  }
+  return hits;
 }
 
 /** The core: find a quote in already-folded text. Offsets are into `text`. */
-function findInFolded(text: string, quote: Quote, { fuzzy = true, minQuality = 0.75 }: FindOptions = {}): FindResult {
+function findInFolded(text: string, quote: Quote, { fuzzy = true, minQuality = 0.75, spaceless = false }: FindOptions = {}): FindResult {
   const exact = normalizeText(quote.exact);
   if (!exact) return { ok: false, reason: 'not-found', candidates: 0 };
-  const hits: number[] = [];
-  for (let i = text.indexOf(exact); i !== -1; i = text.indexOf(exact, i + 1)) hits.push(i);
-  if (hits.length === 1) return { ok: true, match: { start: hits[0]!, end: hits[0]! + exact.length, how: 'exact', score: 1 } };
+  const hits = literalHits(text, exact, spaceless);
+  const found1 = (h: { start: number; end: number; how: 'exact' | 'spaceless' }): FindResult => ({
+    ok: true,
+    match: { start: h.start, end: h.end, how: h.how, score: 1 },
+  });
+  if (hits.length === 1) return found1(hits[0]!);
   if (hits.length > 1) {
-    const scored = hits.map((h) => ({ h, s: contextScore(text, h, h + exact.length, quote) })).sort((a, b) => b.s - a.s);
-    if (scored[0]!.s - scored[1]!.s > 0.05) {
-      const h = scored[0]!.h;
-      return { ok: true, match: { start: h, end: h + exact.length, how: 'exact', score: 1 } };
-    }
+    const scored = hits.map((h) => ({ h, s: contextScore(text, h.start, h.end, quote) })).sort((a, b) => b.s - a.s);
+    if (scored[0]!.s - scored[1]!.s > 0.05) return found1(scored[0]!.h);
     // The context cannot choose: the recorded occurrence can, if it still exists.
-    const h = quote.occurrence ? hits[quote.occurrence - 1] : undefined;
-    if (h !== undefined) return { ok: true, match: { start: h, end: h + exact.length, how: 'exact', score: 1 } };
+    // (Occurrences are counted over verbatim matches, so they mean nothing for spaceless ones.)
+    const h = quote.occurrence && hits[0]!.how === 'exact' ? hits[quote.occurrence - 1] : undefined;
+    if (h !== undefined) return found1(h);
     return { ok: false, reason: 'ambiguous', candidates: hits.length };
   }
   if (!fuzzy) return { ok: false, reason: 'not-found', candidates: 0 };
@@ -177,30 +199,44 @@ function findInFolded(text: string, quote: Quote, { fuzzy = true, minQuality = 0
   return { ok: true, match: { start: top.m.start, end: top.m.end, how: 'fuzzy', score: top.q } };
 }
 
-/** Fold a string like `normalizeText`, remembering for each folded char where it came from. */
-function foldWithMap(s: string): { folded: string; origin: number[] } {
-  let folded = '';
+/** Folded text and, for each folded char, the index in the source it came from. */
+export interface Folded {
+  text: string;
+  /** `origin[i]` is the source offset of `text[i]`: a ligature's letters all point at the ligature. */
+  origin: number[];
+}
+
+/**
+ * Fold a string like `normalizeText`, remembering for each folded char where it came from.
+ * Folding changes lengths (a ligature `ﬁ` becomes `fi`, runs of whitespace become one space),
+ * so `origin` is how a folded offset goes back to the source.
+ */
+export function fold(s: string): Folded {
+  let text = '';
   const origin: number[] = [];
   let prevSpace = true;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!;
     if (isSpace(ch)) {
       if (prevSpace) continue;
-      folded += ' ';
+      text += ' ';
+      origin.push(i);
       prevSpace = true;
     } else {
-      folded += FOLD[ch] ?? ch;
+      for (const c of FOLD[ch] ?? ch) {
+        text += c;
+        origin.push(i);
+      }
       prevSpace = false;
     }
-    origin.push(i);
   }
-  return { folded, origin };
+  return { text, origin };
 }
 
 /**
  * Find a quote in a plain string, no DOM: the range of the occurrence the selector means.
  * The text is folded for matching (whitespace collapsed, typographic quotes and dashes
- * flattened) but the returned `start`/`end` are offsets into the string you passed.
+ * flattened, ligatures expanded) but the returned `start`/`end` are offsets into the string you passed.
  * Several occurrences are told apart by `prefix` and `suffix`; when they cannot be, the
  * answer is `ambiguous`, never the first one. Exact matching only, unless `fuzzy: true`.
  */
@@ -209,12 +245,72 @@ export function findQuote(text: string, quote: Quote, options?: FindOptions): Fi
 export function findQuote(index: TextIndex, quote: Quote, options?: FindOptions): FindResult;
 export function findQuote(source: string | TextIndex, quote: Quote, options: FindOptions = {}): FindResult {
   if (typeof source !== 'string') return findInFolded(source.text, quote, options);
-  const { folded, origin } = foldWithMap(source);
+  const { text: folded, origin } = fold(source);
   const r = findInFolded(folded, quote, { fuzzy: false, ...options });
   if (!r.ok) return r;
   const { start, end } = r.match;
   // `end` is exclusive: map the last char, then step past it in the original.
   return { ok: true, match: { ...r.match, start: origin[start]!, end: end > start ? origin[end - 1]! + 1 : origin[start] ?? source.length } };
+}
+
+export interface Candidate {
+  /** Offsets into the string you passed (or into the index's text). */
+  start: number;
+  end: number;
+  how: Match['how'];
+  /** 1 for a literal match, else the similarity (0 to 1). */
+  score: number;
+  /** The text just before and after, `context` chars each (from the string you passed, or the index's folded text): evidence for choosing between repeats. */
+  prefix: string;
+  suffix: string;
+}
+
+export interface CandidateOptions extends FindOptions {
+  /** How much text to return on each side of a candidate. Default 32. */
+  context?: number;
+}
+
+/**
+ * Every place a quote could be, best kind of match first: verbatim (after folding) matches;
+ * if there are none and `spaceless` is set, matches with spaces ignored; if there are
+ * none and `fuzzy` is set, the approximate ones, best first. Unlike `findQuote` it never
+ * chooses: a caller with its own evidence (a position on the page, a hint) decides between
+ * them, or reports them as ambiguous. Defaults follow `findQuote`: fuzzy for an index,
+ * exact only for a plain string.
+ */
+export function candidates(text: string, quote: Pick<Quote, 'exact'> | string, options?: CandidateOptions): Candidate[];
+export function candidates(index: TextIndex, quote: Pick<Quote, 'exact'> | string, options?: CandidateOptions): Candidate[];
+export function candidates(source: string | TextIndex, quote: Pick<Quote, 'exact'> | string, options: CandidateOptions = {}): Candidate[] {
+  const { context = 32, minQuality = 0.75, spaceless = false } = options;
+  const fuzzy = options.fuzzy ?? typeof source !== 'string';
+  const raw = typeof source === 'string' ? source : source.text;
+  const f = typeof source === 'string' ? fold(source) : undefined;
+  const text = f ? f.text : raw;
+  const exact = normalizeText(typeof quote === 'string' ? quote : quote.exact);
+  if (!exact) return [];
+  const toSource = (start: number, end: number) => (f ? { start: f.origin[start]!, end: f.origin[end - 1]! + 1 } : { start, end });
+  const make = (start: number, end: number, how: Match['how'], score: number): Candidate => {
+    const r = toSource(start, end);
+    return { ...r, how, score, prefix: raw.slice(Math.max(0, r.start - context), r.start), suffix: raw.slice(r.end, r.end + context) };
+  };
+  const literal = literalHits(text, exact, spaceless);
+  if (literal.length) {
+    // A quote shorter than a ligature's expansion hits the same source range twice.
+    const seen = new Set<string>();
+    return literal.map((h) => make(h.start, h.end, h.how, 1)).filter((c) => !seen.has(`${c.start}:${c.end}`) && !!seen.add(`${c.start}:${c.end}`));
+  }
+  if (!fuzzy) return [];
+  const found = search(text, exact, Math.min(256, Math.floor(exact.length * (1 - minQuality))));
+  // The matcher reports overlapping matches: keep the best of each region.
+  const best = new Map<number, { start: number; end: number; score: number }>();
+  for (const m of found) {
+    const score = 1 - m.errors / exact.length;
+    if (score < minQuality || m.end <= m.start) continue;
+    const key = Math.round(m.end / Math.max(4, exact.length / 2));
+    const prev = best.get(key);
+    if (!prev || prev.score < score) best.set(key, { start: m.start, end: m.end, score });
+  }
+  return [...best.values()].sort((a, b) => b.score - a.score || a.start - b.start).map((c) => make(c.start, c.end, 'fuzzy', c.score));
 }
 
 /** A DOM range over a match. */

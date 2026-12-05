@@ -164,6 +164,8 @@ A page in a sandboxed frame (no storage, no fetch, no modules) cannot use browse
 
 The hash is `#p=<element id>&q=<exact>&pre=<prefix>&suf=<suffix>&n=<occurrence>&from=<label>` (values URI-encoded), or a bare `#<element id>`. `p` scopes the search to that element, `from` labels the banner, and the page re-applies on `hashchange`. From code, `annoquest/highlight` has `parseHash`, `buildHash`, `highlightTarget(document, target)`, `clearHighlight` and `installHighlightOnHash(window)`; `annoquest/anchor.iife.js` is the anchoring core alone as a classic script (global `AQ`). Nothing in the format knows who links to the page.
 
+To prepare a static page in one step, `annoquest passages page.html --out page.html --highlight` stamps stable, content-derived ids on its innermost blocks (`<prefix>-<first words>`, made unique with `-2`, `-3`; `--prefix`, `--words`) so `#p=<id>` links survive edits elsewhere on the page, and inlines `highlight-on-hash.js` (`--no-bare-id` adds `data-bare-id="false"`, so in-page anchors such as a table of contents scroll but are not tinted). From code: `stampPassageIds(document, { prefix, words })` and `inlineScript(html, source, attrs)`; `highlightTarget(doc, target, { bareId: false })` is the same switch.
+
 ## For agents
 
 `skills/annoquest/SKILL.md` is the procedure for building a request (pick items, anchor them, choose response types, check, deliver, collect). Install it with `gh skill install i2mint/annoquest annoquest`, or read [llms.txt](llms.txt).

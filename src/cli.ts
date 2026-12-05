@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseHTML } from 'linkedom';
 import { z } from 'zod';
-import { bakeRequest, inlineDocuments } from './bake';
+import { bakeRequest, inlineDocuments, inlineScript } from './bake';
+import { stampPassageIds } from './passages';
 import { parseResponses, summarize, summaryMarkdown } from './collect';
 import { toElicitation } from './elicit';
 import { AnnoquestError } from './errors';
@@ -31,6 +32,9 @@ const HELP = `annoquest — guided annotation requests
                                                          resolve every item's passage; exit 1 if any fails
   annoquest bake <request.json> [--out page.html] [--doc id=path|url]... [--inline] [--no-check]
                                                          one self-contained HTML page (viewer + request [+ snapshots])
+  annoquest passages <page.html> [--out page.html] [--prefix p] [--words 6] [--highlight [--no-bare-id]]
+                                                         stamp stable, content-derived ids on a static page's innermost blocks;
+                                                         --highlight inlines highlight-on-hash.js, so #p=<id>&q=... opens on the passage
   annoquest link <request.json> --viewer <url> [--reader id] [--lang fr] [--spec-url url]
                                                          a link carrying the request (#r=) or pointing at it (?spec=)
   annoquest collect <file|dir|reply-link>... --request <request.json> [--format json|markdown]
@@ -149,6 +153,10 @@ async function main(argv: string[]): Promise<number> {
       write: { type: 'boolean' },
       inline: { type: 'boolean' },
       'no-check': { type: 'boolean' },
+      prefix: { type: 'string' },
+      words: { type: 'string' },
+      highlight: { type: 'boolean' },
+      'no-bare-id': { type: 'boolean' },
       viewer: { type: 'string' },
       reader: { type: 'string' },
       lang: { type: 'string' },
@@ -198,6 +206,21 @@ async function main(argv: string[]): Promise<number> {
       const target = values.out ?? `${request.id}.html`;
       writeFileSync(target, page);
       out({ ok: true, out: target, bytes: page.length, items: request.items.length, inline: request.documents.filter((d) => d.source.kind === 'inline').map((d) => d.id) });
+      return 0;
+    }
+    case 'passages': {
+      const file = positionals[0];
+      if (!file) throw new AnnoquestError('invalid', '`annoquest passages` needs an HTML file.');
+      const source = readFileSync(file, 'utf8');
+      const { document } = parseHTML(source);
+      const words = values.words === undefined ? undefined : Number(values.words);
+      if (words !== undefined && !(words >= 1)) throw new AnnoquestError('invalid', '--words needs a positive number.');
+      const stamped = stampPassageIds(document, { ...(values.prefix ? { prefix: values.prefix } : {}), ...(words ? { words } : {}) });
+      let page: string = document.toString();
+      if (values.highlight) page = inlineScript(page, builtPage('highlight-on-hash.js'), values['no-bare-id'] ? { 'data-bare-id': 'false' } : {});
+      const target = values.out ?? file;
+      writeFileSync(target, page);
+      out({ ok: true, out: target, stamped: stamped.length, ids: stamped.map((s) => s.id), highlight: !!values.highlight });
       return 0;
     }
     case 'link': {

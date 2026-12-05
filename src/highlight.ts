@@ -33,6 +33,11 @@ export interface HighlightOptions {
   banner?: boolean;
   /** Scroll the passage into view (default true). */
   scroll?: boolean;
+  /**
+   * Tint the element a bare `#<id>` names (default true). Set false so in-page anchors (a table
+   * of contents, a footnote) only scroll, as the browser does, and only a `#p=...&q=...` link highlights.
+   */
+  bareId?: boolean;
 }
 
 export type HighlightResult =
@@ -190,7 +195,7 @@ export function highlightTarget(doc: Document, target: HashTarget | null, option
   const scope = target.id ? doc.getElementById(target.id) : doc.body;
 
   if (!target.quote) {
-    if (!scope) return { status: 'none' };
+    if (!scope || (options.bareId === false && !target.from)) return { status: 'none' };
     const prev = scope.getAttribute('style');
     if (prev !== null) scope.setAttribute(`${attr}-style`, prev);
     scope.setAttribute(attr, 'element');

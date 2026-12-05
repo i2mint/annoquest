@@ -31,3 +31,14 @@ export function bakeRequest(request: Request, viewerHtml: string): string {
   html = html.includes(MARKER) ? html.replace(MARKER, () => tag) : html.replace('</head>', () => `${tag}</head>`);
   return html;
 }
+
+/**
+ * `html` with `source` (a classic script, such as `highlight-on-hash.js`) inlined before `</body>`,
+ * or at the end if there is none. `attrs` become attributes of the script tag
+ * (`{ 'data-bare-id': 'false' }`). Safe against `</script` inside the source.
+ */
+export function inlineScript(html: string, source: string, attrs: Record<string, string> = {}): string {
+  const a = Object.entries(attrs).map(([k, v]) => ` ${k}="${v.replace(/[&"<>]/g, (c) => `&#${c.charCodeAt(0)};`)}"`).join('');
+  const tag = `<script${a}>${source.replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--')}</script>`;
+  return /<\/body\s*>/i.test(html) ? html.replace(/<\/body\s*>(?![\s\S]*<\/body\s*>)/i, (m) => `${tag}${m}`) : html + tag;
+}

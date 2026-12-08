@@ -18,6 +18,8 @@ export interface Tracker {
   page(url: string, title?: string): void;
   /** Watch a document for activity and scrolling (the frame's, after each navigation). */
   watch(doc: Document): void;
+  /** Activity reported by a page the viewer cannot watch itself (through its agent), with its scroll depth so far. */
+  activity(depth?: number): void;
   dispose(): void;
 }
 
@@ -76,6 +78,10 @@ export function createTracker(emit: (events: EventInput[]) => void, { beat = BEA
       } catch {
         /* a document we cannot reach: nothing to watch */
       }
+    },
+    activity(d) {
+      touch();
+      if (url && d !== undefined && d > (depth.get(url) ?? 0)) depth.set(url, Math.round(Math.min(1, d) * 100) / 100);
     },
     dispose() {
       win.clearInterval(timer);

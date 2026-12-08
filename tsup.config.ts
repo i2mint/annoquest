@@ -29,6 +29,15 @@ export default defineConfig([
     outExtension: () => ({ js: '.js' }),
   },
   {
+    // The in-page agent: a page includes it so a viewer on another origin can annotate it over
+    // postMessage, its scripts still running (viewer/agent.ts). Served by the viewer's host at a stable URL.
+    entry: { agent: 'viewer/agent.ts' },
+    format: ['iife'],
+    minify: true,
+    clean: false,
+    outExtension: () => ({ js: '.js' }),
+  },
+  {
     entry: { cli: 'src/cli.ts' },
     format: ['esm'],
     platform: 'node',

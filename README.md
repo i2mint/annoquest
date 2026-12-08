@@ -57,6 +57,18 @@ Or from a phone: the owner page (`annoquest_server.mk_owner_app`, mounted behind
 
 A page on the viewer's own site is framed live, scripts and all. Any other site goes through the server's proxy, which serves it without scripts and only for sites the server's owner made a link for (the token in the link is an HMAC of the site). See [docs/design.md](docs/design.md#v02-freeform-annotation-the-event-log-and-content-links).
 
+### Pages on another site that keep their scripts: the in-page agent
+
+A page on another origin (an interactive page, a sandboxed share page) can stay live, scripts running, if it carries the **agent**, one classic script served beside the viewer:
+
+```html
+<script src="https://your.site/annoquest/agent.js" data-viewer="https://your.site"></script>
+```
+
+and the link asks for it (`link … --agent`, which adds `agent=1`). Only the viewer may connect to it: the origins in `data-viewer`, or by default the origin that served the script. The viewer then frames the page itself, isolated (scripts on, opaque origin), and drives it over `postMessage`: it finds and paints passages, scrolls to them, and hears the reader's selections and clicks. When no agent answers it shows the proxy's copy, as without `--agent`. A page whose text is not in the DOM (a canvas, a PDF viewer) registers `window.annotationHooks = { describe, paint, reveal }` and comments carry a W3C `FragmentSelector` or `SvgSelector`. `annoquest agent --out agent.js` writes the script for a host; the server serves it at `/agent.js`. Protocol and trust rules: [docs/design.md](docs/design.md#v05-the-remote-surface-and-never-losing-a-comment).
+
+Readers can **download their comments** (Markdown or JSON), copy a **private link to continue on another device** (it carries their device key: whoever holds it can read and change their comments; opening it asks before switching), and comments whose passage a changed page no longer has are listed as **couldn't place**, never dropped.
+
 ## Response types
 
 Built-in presets (`annoquest presets`), each option tagged with a tone (positive, neutral, attention, blocking) so collection works the same for all of them:

@@ -299,6 +299,8 @@ export function exportLog(batches: EventBatch[], { request, requestId }: { reque
 
 const mins = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${(ms / 60_000).toFixed(1)} min`);
 const one = (s: string) => s.replace(/\s+/g, ' ').trim();
+/** One table cell: one line, its pipes escaped (page titles and addresses come from the pages themselves). */
+const cell = (s: string) => one(s).replace(/\|/g, "\\|");
 
 /** The export as Markdown: for each reader, the comments, the answers, and where they read for how long. */
 export function exportMarkdown(x: Export, { request }: { request?: Request } = {}): string {
@@ -314,7 +316,9 @@ export function exportMarkdown(x: Export, { request }: { request?: Request } = {
       lines.push('### Comments', '', '| page | passage | # | comment | at |', '|---|---|---|---|---|');
       for (const e of extras) {
         const q = e.target.quote;
-        lines.push(`| ${e.url ?? e.doc} | ${q ? `“${one(q.exact).slice(0, 160)}”` : ''} | ${q?.occurrence ?? 1} | ${one(e.comment).replace(/\|/g, '\\|')} | ${e.at} |`);
+        const sel = e.target.selector;
+        const passage = q ? `“${cell(q.exact).slice(0, 160)}”` : sel ? `(${sel.type}: ${cell(sel.value).slice(0, 120)})` : '';
+        lines.push(`| ${cell(e.url ?? e.doc)} | ${passage} | ${q?.occurrence ?? 1} | ${cell(e.comment)} | ${e.at} |`);
       }
       lines.push('');
     }
@@ -330,7 +334,7 @@ export function exportMarkdown(x: Export, { request }: { request?: Request } = {
     }
     if (a.pages.length) {
       lines.push('### Pages', '', '| page | views | on screen | active | furthest scroll | first seen |', '|---|---|---|---|---|---|');
-      for (const p of a.pages) lines.push(`| ${p.title ? `${one(p.title)} — ` : ''}${p.url} | ${p.views} | ${mins(p.dwellMs)} | ${mins(p.activeMs)} | ${p.depth === undefined ? '' : `${Math.round(p.depth * 100)}%`} | ${p.firstAt} |`);
+      for (const p of a.pages) lines.push(`| ${p.title ? `${cell(p.title)} — ` : ''}${cell(p.url)} | ${p.views} | ${mins(p.dwellMs)} | ${mins(p.activeMs)} | ${p.depth === undefined ? '' : `${Math.round(p.depth * 100)}%`} | ${p.firstAt} |`);
       lines.push('');
     }
   }

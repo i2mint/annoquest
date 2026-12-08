@@ -151,6 +151,23 @@ export const en = {
   reopen: 'Reopen',
   resolvedBy: (who: string) => `Resolved by ${who}`,
   replies: (n: number) => `${n} ${plural(n, 'reply', 'replies')}`,
+  // Never losing a comment
+  unplaced: (n: number) => `Couldn't place (${n})`,
+  unplacedHint: 'The page has changed since: these passages are no longer in it. The comments are kept.',
+  keepTitle: 'Keep a copy',
+  downloadMine: 'Download my comments',
+  asMarkdown: 'Markdown',
+  asJson: 'JSON',
+  resumeTitle: 'Continue on another device',
+  copyResumeLink: 'Copy my private link',
+  resumeCopied: 'Link copied ✓',
+  resumeWarning: 'Anyone with this link can read and change your comments here: keep it to yourself.',
+  resumeCopyThis: 'Copy this link:',
+  resumeAsk: 'This link continues comments made on another device. Continue them here? What this browser already wrote stays saved under this browser.',
+  resumeYes: 'Continue them here',
+  resumeNo: 'No, keep this browser’s',
+  resumeAdopted: 'This browser continues comments from another device.',
+  resumeUndo: 'Go back to this browser’s own',
 };
 
 export type Messages = typeof en;
@@ -268,6 +285,22 @@ export const fr: Messages = {
   reopen: 'Rouvrir',
   resolvedBy: (who) => `Traité par ${who}`,
   replies: (n) => `${n} ${plural(n, 'réponse', 'réponses')}`,
+  unplaced: (n) => `Impossible à replacer (${n})`,
+  unplacedHint: 'La page a changé depuis : ces passages n’y figurent plus. Les commentaires sont conservés.',
+  keepTitle: 'Garder une copie',
+  downloadMine: 'Télécharger mes commentaires',
+  asMarkdown: 'Markdown',
+  asJson: 'JSON',
+  resumeTitle: 'Continuer sur un autre appareil',
+  copyResumeLink: 'Copier mon lien privé',
+  resumeCopied: 'Lien copié ✓',
+  resumeWarning: 'Toute personne ayant ce lien peut lire et modifier vos commentaires ici : gardez-le pour vous.',
+  resumeCopyThis: 'Copiez ce lien :',
+  resumeAsk: 'Ce lien reprend des commentaires faits sur un autre appareil. Les continuer ici ? Ce que ce navigateur a déjà écrit reste enregistré sous ce navigateur.',
+  resumeYes: 'Les continuer ici',
+  resumeNo: 'Non, garder ceux de ce navigateur',
+  resumeAdopted: 'Ce navigateur continue des commentaires d’un autre appareil.',
+  resumeUndo: 'Revenir à ceux de ce navigateur',
 };
 
 /** Every catalogue, by language (the list is `LANGS` in `src/lang.ts`; a missing one fails the type check). */

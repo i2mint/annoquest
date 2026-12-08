@@ -44,6 +44,7 @@ const HELP = `annoquest — guided annotation requests
                                                          from a request's event logs: each reader's final state
                                                          (answers, comments) and where they read, for how long
   annoquest viewer [--api <url>] [--out page.html]       the built viewer, pointed at a server's API (for hosting)
+  annoquest agent [--out agent.js]                       the in-page agent: a page that includes it can be annotated from the viewer on another origin
   annoquest owner-page [--api <url>] [--out page.html]   the owner's page (requests, readers, exports, links), pointed at the owner API
   annoquest revise <request.json> --viewer <url> [--against <published.json>] [--api <url> [--header 'K: V']...]
                                                          a new revision under the same id: the diff, and a link whose
@@ -252,6 +253,15 @@ async function main(argv: string[]): Promise<number> {
       if (!request && ids.length > 1) throw new AnnoquestError('invalid', `Events from several requests (${ids.join(', ')}); pass --request or one folder.`);
       const x = exportLog(batches, { request, requestId: ids[0] });
       out(values.format === 'markdown' ? exportMarkdown(x, { request }) : { ...x, rejected });
+      return 0;
+    }
+    case 'agent': {
+      // The in-page agent (classic script): a host serves it beside the viewer, at a stable URL.
+      const script = builtPage('agent.js');
+      if (values.out) {
+        writeFileSync(values.out, script);
+        out({ ok: true, out: values.out, bytes: script.length });
+      } else process.stdout.write(script);
       return 0;
     }
     case 'viewer':

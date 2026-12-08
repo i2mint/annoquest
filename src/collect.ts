@@ -234,3 +234,42 @@ export function summaryMarkdown(s: Summary): string {
   }
   return out.join('\n');
 }
+
+/**
+ * One reader's own answers and comments as Markdown: what "Download my comments" saves, so a
+ * reader keeps a copy of what they wrote whatever happens to the server or this device.
+ * Comments come first by page, each with the passage it is on; replies are marked as such.
+ */
+export function readerMarkdown(request: Request, r: Responses, { unplaced = [] as readonly string[] } = {}): string {
+  const line = (s: string) => s.replace(/\s*\n\s*/g, ' ').trim();
+  const who = r.reader.name ?? r.reader.id ?? r.reader.email;
+  const out: string[] = [`# ${request.title}: my comments`, '', `${who ? `${who} · ` : ''}saved ${r.updatedAt}`, ''];
+  const lost = new Set(unplaced);
+  const docTitle = (id: string) => request.documents.find((d) => d.id === id)?.title ?? id;
+  const where = (x: Responses['extras'][number]) => x.url ?? docTitle(x.doc);
+  const extras = [...r.extras].sort((a, b) => (where(a) < where(b) ? -1 : where(a) > where(b) ? 1 : a.at < b.at ? -1 : 1));
+  let page: string | undefined;
+  for (const x of extras) {
+    if (where(x) !== page) {
+      page = where(x);
+      out.push(`## ${page}`, '');
+    }
+    const quote = x.target.quote?.exact;
+    if (quote) out.push(`> ${line(quote)}`, '');
+    else if (x.target.selector) out.push(`> (${x.target.selector.type}: ${line(x.target.selector.value).slice(0, 200)})`, '');
+    out.push(`${x.parent ? '**Reply:** ' : ''}${x.comment}${lost.has(x.id) ? '\n\n*(could not be placed on the current version of the page)*' : ''}`, '', `<sub>${x.at}</sub>`, '');
+  }
+  const answered = request.items.filter((i) => r.answers[i.id] && (r.answers[i.id]!.value !== undefined || r.answers[i.id]!.comment));
+  if (answered.length) {
+    out.push('## Answers', '');
+    for (const it of answered) {
+      const a = r.answers[it.id]!;
+      const rt = resolveResponseType(it, request);
+      const vals = a.value === true ? [rt.options[0]?.label ?? 'yes'] : ([] as string[]).concat(a.value ?? []).map((v) => rt.options.find((o) => o.value === v)?.label ?? v);
+      out.push(`- **${line(it.title ?? it.prompt)}**: ${vals.join(', ') || '(comment)'}${a.comment ? ` — ${line(a.comment)}` : ''}`);
+    }
+    out.push('');
+  }
+  if (!extras.length && !answered.length) out.push('(nothing yet)', '');
+  return out.join('\n');
+}

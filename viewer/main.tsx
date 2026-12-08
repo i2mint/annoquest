@@ -7,7 +7,7 @@ import { parseRequest } from '../src/request';
 import { Responses } from '../src/spec';
 import { diffResponses } from '../src/events';
 import { App } from './App';
-import { deviceId, deviceReader } from './device';
+import { adoptedFor, deviceId, deviceReader, takeResumeKey } from './device';
 import { loadRequest } from './load';
 import type { DataProvider } from '@zodal/store';
 import { bindDrafts, createDrafts, guardUnload } from './drafts';
@@ -31,12 +31,15 @@ export async function mountViewer(root: HTMLElement, { store = defaultStore() }:
   useViewer.subscribe((s, prev) => {
     if (s.lang !== prev.lang) document.documentElement.lang = s.lang;
   });
+  // A resume link's device key, taken out of the address bar before anything else reads it.
+  const resumed = takeResumeKey();
   try {
     const loaded = await loadRequest();
     let request = loaded.request;
     const { origin, reader: readerParam, group } = loaded;
     const v = useViewer.getState();
-    const device = deviceId();
+    // This browser's device for this request (another device's, if the reader chose to continue it here).
+    const device = deviceId(undefined, { scope: request.id });
     sink = makeSink(request, (s) => useViewer.getState().setSink(s), { device, group });
     if (sink) v.setSink({ kind: 'saving' });
     const user = sink ? (await sink.whoami())?.toLowerCase() ?? null : null;
@@ -86,6 +89,11 @@ export async function mountViewer(root: HTMLElement, { store = defaultStore() }:
     const remote = sink ? await sink.mine() : undefined;
     responses = mergeResponses(responses, remote);
     v.init({ request, reader, responses });
+    // A resume link is offered where the server keeps this reader's comments by this device.
+    v.setDevice(sink && !user ? device : null);
+    // A resume link for another device: offered, never taken without the reader's yes (see device.ts).
+    if (resumed && resumed !== device && sink && !user) v.setResume({ offer: resumed });
+    if (adoptedFor(request.id)) v.setResume({ adopted: true });
     if (sink) {
       // Anything kept here but not yet on the server (closed while offline, signed out…) goes now.
       const missing = diffResponses(remote ?? null, responses);

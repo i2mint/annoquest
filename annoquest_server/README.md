@@ -13,6 +13,7 @@ ANNOQUEST_IDENTITY_HEADER=Remote-User ANNOQUEST_DOCS_DIR=./docs uvicorn annoques
 | `data_dir` | `ANNOQUEST_SERVER_DATA_DIR` | `~/.local/share/annoquest/server` |
 | `owners` | `ANNOQUEST_OWNERS` (comma-separated) | none (each request's `requester.email` is its owner) |
 | `viewer` | `ANNOQUEST_VIEWER` | `frontend/dist/index.html`, then `dist/viewer.html` |
+| `agent` | | `frontend/dist/agent.js`, then `dist/agent.js`: the in-page agent, served at `/agent.js` to any origin |
 | `docs_dir` | `ANNOQUEST_DOCS_DIR` | none |
 | `public` | `ANNOQUEST_PUBLIC` | off: a site with no sign-in in front (readers self-declared, no owner over HTTP) |
 | `api_prefix` | | `/api` (`""` when the platform mounts the app under an API path itself) |

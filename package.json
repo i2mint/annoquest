@@ -1,6 +1,6 @@
 {
   "name": "annoquest",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Guided annotation requests, agent-first: give a reader documents and a prioritised list of items to read, check and annotate; answers autosave and autosubmit; collect them as an alignment summary.",
   "type": "module",
   "main": "dist/index.cjs",
@@ -42,11 +42,13 @@
     },
     "./anchor.iife.js": "./dist/anchor.iife.js",
     "./highlight-on-hash.js": "./dist/highlight-on-hash.js",
+    "./agent.js": "./dist/agent.js",
     "./viewer.html": "./dist/viewer.html",
     "./package.json": "./package.json"
   },
   "sideEffects": [
     "./dist/highlight-on-hash.js",
+    "./dist/agent.js",
     "./dist/*.iife.js"
   ],
   "publishConfig": {

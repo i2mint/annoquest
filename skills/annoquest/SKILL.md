@@ -64,7 +64,7 @@ Worst first: blocked (someone said no; read their reason), to discuss, waiting (
 No items to write: one link opens a page (and the pages it links to on the same site) for the reader to highlight and comment on. Every comment, edit and page view is sent as it happens; the reader has nothing to submit, and the instructions they see say so (including that page views and time are recorded).
 
 ```bash
-ssh <server> python -m annoquest_server link <page url> --viewer <server viewer url> [--reader <id>] [--lang fr] [--group <name>]   # prints the link
+ssh <server> python -m annoquest_server link <page url> --viewer <server viewer url> [--reader <id>] [--lang fr] [--group <name>] [--agent]   # prints the link
 ssh <server> python -m annoquest_server events <request id> > events.json     # later: everything sent (the owner page, if the server has one, shows the same)
 annoquest export events.json --format markdown                                # each reader's comments (page, passage, occurrence, comment) and time per page
 ```
@@ -74,6 +74,7 @@ annoquest export events.json --format markdown                                # 
 - `--reader` (or `&user_id=` in the link) names the reader; without it each browser gets its own random id. Make one link per person when you need to tell people apart.
 - The request id is in the export and in the server's `events/` folder (`c-…`); `annoquest collect` also reads event logs, so a guided request with a server sink is collected the same way.
 - A page on the viewer's own site is shown live, with its scripts (single-page apps work). Any other site goes through the server's proxy, without scripts: pages that only render with JavaScript show only what the server sends.
+- Unless the page carries the agent (`<script src="<viewer>/agent.js" data-viewer="<viewer origin>">`): then `link … --agent` frames it itself, scripts running, annotated over `postMessage`; with no agent answering, the proxy's copy is shown. Pages drawn on a canvas register `window.annotationHooks`; see the README.
 - A guided request can be freeform too: items plus `"allowExtra": true` (the default), and `"track": true` to record reading.
 
 ## Gotchas

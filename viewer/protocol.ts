@@ -72,7 +72,9 @@ export const wrap = <T extends { type: string }>(m: T): Message<T> => ({ annoque
 
 const MAX_TEXT = 20_000;
 const MAX_ID = 200;
-const MAX_LIST = 5_000;
+const MAX_LIST = 2_000;
+/** A passage as shown in the panel (the agent cuts longer ones). */
+const MAX_PASSAGE = 4_000;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown, max = MAX_TEXT): v is string => typeof v === 'string' && v.length <= max;
@@ -108,7 +110,7 @@ function readPage(v: unknown): PageInfo | null {
 }
 
 function readPlacement(v: unknown): Placement | null {
-  if (!isObj(v) || typeof v.how !== 'string' || !HOWS.has(v.how) || !optStr(v.passage) || !optStr(v.passageHash, 200) || !optStr(v.sectionLabel, 500)) return null;
+  if (!isObj(v) || typeof v.how !== 'string' || !HOWS.has(v.how) || !optStr(v.passage, MAX_PASSAGE) || !optStr(v.passageHash, 200) || !optStr(v.sectionLabel, 500)) return null;
   return { how: v.how as Placement['how'], ...(v.passage !== undefined ? { passage: v.passage } : {}), ...(v.passageHash !== undefined ? { passageHash: v.passageHash } : {}), ...(v.sectionLabel !== undefined ? { sectionLabel: v.sectionLabel } : {}) };
 }
 
@@ -127,16 +129,14 @@ export function readFromAgent(data: unknown): FromAgent | null {
       return page ? { type: 'page', page } : null;
     }
     case 'placement': {
-      if (!isObj(data.anchors) || !ids(data.unplaced)) return null;
+      // A bad entry is dropped, not the whole report; at most MAX_LIST entries are read.
+      if (!isObj(data.anchors) || !Array.isArray(data.unplaced)) return null;
       const anchors: Record<string, Placement> = {};
-      const entries = Object.entries(data.anchors);
-      if (entries.length > MAX_LIST) return null;
-      for (const [id, p] of entries) {
+      for (const [id, p] of Object.entries(data.anchors).slice(0, MAX_LIST)) {
         const got = id.length <= MAX_ID ? readPlacement(p) : null;
-        if (!got) return null;
-        anchors[id] = got;
+        if (got) anchors[id] = got;
       }
-      return { type: 'placement', anchors, unplaced: data.unplaced };
+      return { type: 'placement', anchors, unplaced: data.unplaced.slice(0, MAX_LIST).filter((x): x is string => str(x, MAX_ID)) };
     }
     case 'selection': {
       if (data.selection === null) return { type: 'selection', selection: null };

@@ -10,7 +10,7 @@ import type { Doc, Extra, Item, Option, Request, ResponseType, Target } from '..
 import { originalUrl, pageKey } from '../src/content';
 import type { Tracker } from './track';
 import { DocFrame, frameSurface, shadowSurface, textFragmentUrl } from './docframe';
-import { listenToFrame, localSurface, probeAgent, remoteSurface, type DocSurface, type SurfaceEvents } from './surface';
+import { listenToFrame, localSurface, probeAgent, remoteSurface, type AnnotationHooks, type DocSurface, type SurfaceEvents } from './surface';
 import { PROTOCOL, readFromAgent, wrap, type PageInfo, type Placement } from './protocol';
 import { mountShadowDocument } from './shadowdoc';
 import type { HttpSink } from './persist';
@@ -21,7 +21,7 @@ import { answered, modeOf, queue, tiers, useT, useViewer, type ViewerState } fro
 import { fill, introText } from './i18n';
 import { groupThreads, type Thread, type ThreadComment } from '../src/events';
 import { mergeResponses, readerMarkdown } from '../src/collect';
-import { resumeLink } from './device';
+import { adoptDevice, forgetDevice, resumeLink } from './device';
 const TONE_CLASS: Record<Option['tone'], string> = { positive: 'tone-pos', neutral: 'tone-neu', attention: 'tone-att', blocking: 'tone-blk' };
 
 // ---------------------------------------------------------------------------
@@ -65,7 +65,8 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   });
   const mode = modeOf(request, reader);
   const frames = useRef(new Map<string, DocSurface | null>());
-  const [, bump] = useState(0);
+  /** Bumped when a document's surface is set (attached, replaced, or gone). */
+  const [frameTick, bump] = useState(0);
   /** Bumped when a document's placements change (a remote page answered, a live page re-rendered). */
   const [placed, setPlaced] = useState(0);
   const keptNew = kept.find((d): d is Extract<DraftValue, { kind: 'new' }> => d.kind === 'new');
@@ -111,13 +112,17 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   // A live document that re-renders repaints itself (the surface keeps what was painted last).
   useEffect(() => {
     for (const [docId, f] of frames.current) if (f) paint(docId, f);
+  }, [current, responses, frameTick, pages, extras]);
+  // Scroll to the current passage when the reader moves to it (or its document first shows), never
+  // because the page re-rendered or a comment arrived: the reader may be reading elsewhere.
+  useEffect(() => {
     if (currentItem) frames.current.get(docOfItem(currentItem).id)?.reveal(currentItem);
-  }, [current, responses, frames.current.size, bump, pages, extras]);
+  }, [current, frameTick]);
   // What the reader saw of the current passage, once its document says where it is.
   useEffect(() => {
     const a = currentItem ? anchorOf(currentItem) : null;
     if (currentItem && a) setSeen(currentItem.id, a.passageHash);
-  }, [current, placed, frames.current.size]);
+  }, [current, placed, frameTick]);
 
   const onFrame = useCallback((docId: string, frame: DocSurface | null) => {
     frames.current.set(docId, frame);
@@ -137,7 +142,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
     }),
     [],
   );
-  const unplacedIds = useMemo(() => new Set([...frames.current.values()].flatMap((f) => f?.unplaced() ?? [])), [placed, frames.current.size]);
+  const unplacedIds = useMemo(() => new Set([...frames.current.values()].flatMap((f) => f?.unplaced() ?? [])), [placed, frameTick]);
 
   const next = () => {
     const at = currentItem ? items.indexOf(currentItem) : -1;
@@ -183,6 +188,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
         {!freeform && <Progress items={items} />}
         {freeform ? (
           <div className="panel-body">
+            <ResumeOffer request={request} sink={sink} />
             {selectionBox}
             <Freeform request={request} />
             <Unplaced ids={unplacedIds} extras={extras} focused={focused} onFocused={setFocused} />
@@ -191,6 +197,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
           </div>
         ) : (
         <div className="panel-body">
+          <ResumeOffer request={request} sink={sink} />
           {view === 'intro' && <Intro request={request} items={items} onStart={start} />}
           {view === 'pause' && currentItem && <Pause next={currentItem} onGo={() => setView('item')} onStop={() => setView('done')} />}
           {view === 'item' && currentItem && (
@@ -266,8 +273,10 @@ const opaqueOrigin = () => {
 /** Where a framed document is now, as a page: its original address (not the proxy's), or the document's own for a snapshot. */
 function pageOf(doc: Doc, p: PageInfo): { url: string; title?: string } {
   const own = doc.href ?? (doc.source.kind === 'url' ? new URL(doc.source.url, location.href).href : `#${doc.id}`);
-  const url = /^https?:/i.test(p.url) ? pageKey(originalUrl(p.url)) : own;
-  return { url, ...(p.title?.trim() ? { title: p.title.trim() } : {}) };
+  const found = /^https?:/i.test(p.url) ? pageKey(originalUrl(p.url)) : own;
+  // Only a web address is kept (a proxy link could name anything as its page).
+  const url = /^https?:\/\//i.test(found) ? found : own;
+  return { url, ...(p.title?.trim() ? { title: p.title.trim().slice(0, 500) } : {}) };
 }
 
 /** A document's own page, as its surface reports it. */
@@ -340,6 +349,22 @@ function DocView({ doc, hidden, onFrame, eventsFor, tracker, isFirstDoc }: DocVi
     const frame = ref.current;
     if (!frame || inline || !src) return;
     const expected = originOf(src);
+    // What the agent says of its page: a page on another site than the document's is not the
+    // document (the reader followed a link away): it gets nothing, and the view detaches.
+    const remoteEvents: SurfaceEvents = {
+      ...events,
+      onPage: (p) => {
+        if (originOf(p.url) !== expected) {
+          remote.current?.left();
+          return detach();
+        }
+        if (shown.current !== remote.current) {
+          use(remote.current);
+          setMode('remote');
+        }
+        events.onPage(p);
+      },
+    };
     return listenToFrame(frame, (data, origin) => {
       if (origin !== 'null' && origin !== expected) return;
       if (!remote.current) {
@@ -349,9 +374,7 @@ function DocView({ doc, hidden, onFrame, eventsFor, tracker, isFirstDoc }: DocVi
         // An agent said hello: connect it. Only once it is ready (it may refuse this viewer) is the page remote.
         if (m.type === 'hello' && m.protocol === PROTOCOL) return peer.post(wrap({ type: 'connect', protocol: PROTOCOL }));
         if (m.type !== 'ready') return;
-        remote.current = remoteSurface(peer, events);
-        use(remote.current);
-        setMode('remote');
+        remote.current = remoteSurface(peer, remoteEvents);
       }
       remote.current.receive(data);
     });
@@ -361,7 +384,7 @@ function DocView({ doc, hidden, onFrame, eventsFor, tracker, isFirstDoc }: DocVi
   // (its load event can be seconds later, after fonts and images), and not again on load.
   const attached = useRef<Document | null>(null);
   useEffect(() => {
-    if (!live) return;
+    if (!live || isolated) return; // an isolated page is never readable from here
     const poll = window.setInterval(() => {
       let d: Document | null = null;
       try {
@@ -376,13 +399,23 @@ function DocView({ doc, hidden, onFrame, eventsFor, tracker, isFirstDoc }: DocVi
     return () => window.clearInterval(poll);
   }, [live, src]);
   const onLoad = () => {
-    if (remote.current) return; // the agent reports navigations itself
+    const frame = ref.current!;
+    if (remote.current) {
+      // The frame loaded a page: if no agent is ready there within the wait, the page left the document.
+      void probeAgent(frame).then((ok) => {
+        if (!ok) {
+          remote.current?.left();
+          detach();
+        }
+      });
+      return;
+    }
     try {
       const surface = frameSurface(ref.current!);
       if (attached.current === surface.doc) return;
       attached.current = surface.doc;
       tracker?.watch(surface.doc);
-      const s = localSurface(new DocFrame(surface), events, { live, page: () => pageInfo(surface.doc) });
+      const s = localSurface(new DocFrame(surface), events, { live, page: () => pageInfo(surface.doc), hooks: live ? () => (surface.win as { annotationHooks?: AnnotationHooks }).annotationHooks : undefined });
       // An app's own routes (#/…) are pages too; the document stays, so say when the route changes.
       const onRoute = () => events.onPage(pageInfo(surface.doc));
       surface.win.addEventListener('hashchange', onRoute);
@@ -390,12 +423,14 @@ function DocView({ doc, hidden, onFrame, eventsFor, tracker, isFirstDoc }: DocVi
       use(s);
       setMode('frame');
     } catch {
+      // The document it showed is gone (or was never reachable): nothing may paint into it now.
+      attached.current = null;
+      use(null);
       // Only an opaque origin gets the shadow root: on a normal origin the document must stay
       // in its script-less frame, away from this page's storage and API.
       if (inline && opaqueOrigin()) return setMode('shadow');
       if (!live) return detach();
       // A page on another origin: annotated through its agent, if it has one.
-      const frame = ref.current!;
       void probeAgent(frame).then((ok) => {
         if (ok || remote.current) return;
         if (url?.agent?.fallback && src !== url.agent.fallback) setSrc(url.agent.fallback);
@@ -921,6 +956,43 @@ function Unplaced({ ids, extras, focused, onFocused }: { ids: Set<string>; extra
   );
 }
 
+/** A resume link was opened: continue that device's comments here only if the reader says so. */
+function ResumeOffer({ request, sink }: { request: Request; sink: HttpSink | null }) {
+  const t = useT();
+  const { offer, adopted } = useViewer((s) => s.resume);
+  const [busy, setBusy] = useState(false);
+  if (!offer)
+    return adopted ? (
+      <p className="hint resume-adopted">
+        {t.resumeAdopted}{' '}
+        <button className="link-btn" onClick={() => (forgetDevice(request.id), location.reload())}>
+          {t.resumeUndo}
+        </button>
+      </p>
+    ) : null;
+  return (
+    <div className="selection resume-offer" role="alert">
+      <p>{t.resumeAsk}</p>
+      <div className="row">
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            // What this browser has not sent yet goes first, under this browser's own device.
+            await sink?.flush().catch(() => undefined);
+            adoptDevice(offer, request.id);
+            location.reload();
+          }}
+        >
+          {t.resumeYes}
+        </button>
+        <button onClick={() => useViewer.getState().setResume({ offer: undefined })}>{t.resumeNo}</button>
+      </div>
+    </div>
+  );
+}
+
 /** Save a file the reader can keep. */
 function saveFile(name: string, type: string, text: string) {
   const a = document.createElement('a');
@@ -935,7 +1007,8 @@ function KeepMine({ request, unplaced }: { request: Request; unplaced: Set<strin
   const t = useT();
   const responses = useViewer((s) => s.responses);
   const device = useViewer((s) => s.device);
-  const [copied, setCopied] = useState(false);
+  /** 'copied', or the link itself when the clipboard refused (shown to copy by hand). */
+  const [copied, setCopied] = useState<string | null>(null);
   if (!responses || (!responses.extras.length && !Object.keys(responses.answers).length)) return null;
   const stem = `${request.title.replace(/[^\w-]+/g, '-').slice(0, 40)}-my-comments`;
   return (
@@ -957,14 +1030,21 @@ function KeepMine({ request, unplaced }: { request: Request; unplaced: Set<strin
             className="link-btn"
             title={t.resumeWarning}
             onClick={async () => {
-              await navigator.clipboard?.writeText(resumeLink(location.href, device)).catch(() => undefined);
-              setCopied(true);
+              const link = resumeLink(location.href, device);
+              const ok = await (navigator.clipboard?.writeText(link).then(() => true, () => false) ?? Promise.resolve(false));
+              setCopied(ok ? 'copied' : link);
             }}
           >
-            {copied ? t.resumeCopied : t.copyResumeLink}
+            {copied === 'copied' ? t.resumeCopied : t.copyResumeLink}
           </button>
           <span className="hint"> {t.resumeWarning}</span>
         </p>
+      )}
+      {device && copied && copied !== 'copied' && (
+        <label className="field">
+          {t.resumeCopyThis}
+          <input readOnly value={copied} onFocus={(e) => e.currentTarget.select()} />
+        </label>
       )}
     </section>
   );

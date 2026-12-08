@@ -7,7 +7,7 @@ import { parseRequest } from '../src/request';
 import { Responses } from '../src/spec';
 import { diffResponses } from '../src/events';
 import { App } from './App';
-import { adoptDevice, deviceId, deviceReader, takeResumeKey } from './device';
+import { adoptedFor, deviceId, deviceReader, takeResumeKey } from './device';
 import { loadRequest } from './load';
 import type { DataProvider } from '@zodal/store';
 import { bindDrafts, createDrafts, guardUnload } from './drafts';
@@ -38,9 +38,7 @@ export async function mountViewer(root: HTMLElement, { store = defaultStore() }:
     let request = loaded.request;
     const { origin, reader: readerParam, group } = loaded;
     const v = useViewer.getState();
-    // The device this browser was for this request, and the one a resume link continues as.
-    const before = deviceId(undefined, { scope: request.id });
-    if (resumed && resumed !== before) adoptDevice(resumed, request.id);
+    // This browser's device for this request (another device's, if the reader chose to continue it here).
     const device = deviceId(undefined, { scope: request.id });
     sink = makeSink(request, (s) => useViewer.getState().setSink(s), { device, group });
     if (sink) v.setSink({ kind: 'saving' });
@@ -87,18 +85,15 @@ export async function mountViewer(root: HTMLElement, { store = defaultStore() }:
       id,
     };
     let responses: Stored = mergeResponses(blank, await loadLocal(store, id));
-    // Continued from another device on a browser that had comments of its own here: keep them too
-    // (they are sent below as this reader's, since the server does not hold them under this key).
-    if (device !== before && key === deviceReader(device)) {
-      const mine = await loadLocal(store, `${request.id}:${deviceReader(before)}`);
-      if (mine) responses = mergeResponses(responses, { ...mine, reader: responses.reader });
-    }
     sink?.identify({ reader: key, person: { id: match?.id ?? readerParam, name: match?.name, email: match?.email ?? user ?? undefined } });
     const remote = sink ? await sink.mine() : undefined;
     responses = mergeResponses(responses, remote);
     v.init({ request, reader, responses });
     // A resume link is offered where the server keeps this reader's comments by this device.
     v.setDevice(sink && !user ? device : null);
+    // A resume link for another device: offered, never taken without the reader's yes (see device.ts).
+    if (resumed && resumed !== device && sink && !user) v.setResume({ offer: resumed });
+    if (adoptedFor(request.id)) v.setResume({ adopted: true });
     if (sink) {
       // Anything kept here but not yet on the server (closed while offline, signed out…) goes now.
       const missing = diffResponses(remote ?? null, responses);

@@ -117,7 +117,7 @@ describe('reading analytics', () => {
     const x = exportLog([batch(events)]);
     expect(x.readers[0]!.analytics.pages[0]!.dwellMs).toBe(15_000);
     const md = exportMarkdown(x);
-    expect(md).toContain('| https://e.org/a | “the | pipe” | 2 | hm |');
+    expect(md).toContain('| https://e.org/a | “the \\| pipe” | 2 | hm |'); // a pipe in a passage would break the table
     expect(md).toContain('| A — https://e.org/a | 1 | 15 s | 15 s | 50% |');
   });
 });

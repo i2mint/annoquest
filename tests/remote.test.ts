@@ -65,6 +65,15 @@ window.annotationHooks = {
 
 const SANDBOXED = 'sandbox allow-scripts';
 
+// A busy page on the viewer's own origin (driven directly): a tall page, a ticker that never stops,
+// and a link to a page on another site.
+const SAME = () => `<!doctype html><html><head><title>Same</title></head><body>
+<section id="goals"><h2>Goals</h2><p>We will ship the pilot to three sites in two weeks.</p></section>
+<p>Ticks: <span id="tick">0</span></p><div style="height:4000px"></div>
+<a id="away" href="${B}/plain.html">away</a>
+<script>let n = 0; setInterval(() => (document.getElementById('tick').textContent = String(++n)), 50);</script>
+</body></html>`;
+
 // Another frame on the viewer's page, posting what an agent would: it is not the document's frame.
 const FORGE = `<!doctype html><script>
 setInterval(() => {
@@ -100,6 +109,14 @@ beforeAll(async () => {
     if (m) {
       res.setHeader('content-type', 'text/html');
       return res.end(bakeRequest(requests.get(m[1]!)!, readFileSync(join(DIST, 'viewer.html'), 'utf8')));
+    }
+    if (url.pathname === '/same.html') {
+      res.setHeader('content-type', 'text/html');
+      return res.end(SAME());
+    }
+    if (url.pathname === '/same-canvas.html') {
+      res.setHeader('content-type', 'text/html');
+      return res.end(CANVAS().replace(/<script src="[^"]*agent\.js"><\/script>/, ''));
     }
     if (url.pathname === '/fallback.html') {
       res.setHeader('content-type', 'text/html');
@@ -144,6 +161,10 @@ beforeAll(async () => {
   requests.set('remote-canvas', req('remote-canvas', `${B}/canvas.html`, {}, false));
   requests.set('remote-none', req('remote-none', `${B}/plain.html`, { fallback: `${A}/fallback.html` }));
   requests.set('remote-wrong', req('remote-wrong', `${B}/wrong.html`, { fallback: `${A}/fallback.html` }));
+  const same = (id: string, path: string, items = true) =>
+    requests.set(id, { ...req(id, `${A}${path}`, {}, items), documents: [{ id: 'app', source: { kind: 'url', url: `${A}${path}`, scripts: true } }] } as Request);
+  same('same-busy', '/same.html');
+  same('own-canvas', '/same-canvas.html', false);
   browser = await chromium.launch({ args: ['--mute-audio'] });
 }, 60000);
 
@@ -262,6 +283,87 @@ describe.skipIf(!haveBuild)('a sandboxed page on another origin, through its age
     await expect
       .poll(() => page.evaluate(() => [...((document.querySelector('iframe')!.contentWindow as unknown as { CSS: { highlights: Map<string, Set<Range>> } }).CSS.highlights.get('aq-current') ?? [])].map((r) => r.toString())), { timeout: 10000 })
       .toEqual(['ship the pilot to three sites']);
+    await page.close();
+  }, 60000);
+});
+
+describe.skipIf(!haveBuild)('leaving the document, busy pages, hooks on the viewer\'s origin', () => {
+  it('keeps working when a page on its own origin follows a link to another site', async () => {
+    const page = await browser.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.goto(`${A}/v/same-busy.html`);
+    await page.waitForSelector('button.primary', { timeout: 15000 });
+    await page.click('button.primary');
+    const f = await frameOf(page, '/same.html');
+    await f.click('#away');
+    // Repaint while the viewer waits for an agent there (it has none): nothing may paint into the old page.
+    await page.locator('.card textarea').first().fill('A note while it loads.');
+    await page.waitForTimeout(3500);
+    expect(await page.evaluate(() => document.getElementById('root')?.childElementCount ?? 0)).toBeGreaterThan(0);
+    await expect.poll(() => page.locator('.doc-detached').count(), { timeout: 5000 }).toBeGreaterThan(0);
+    expect(errors).toEqual([]);
+    await page.close();
+  }, 60000);
+
+  it('does not scroll the reader back on a page that keeps changing', async () => {
+    const page = await browser.newPage();
+    await page.goto(`${A}/v/same-busy.html`);
+    await page.waitForSelector('button.primary', { timeout: 15000 });
+    await page.click('button.primary');
+    const f = await frameOf(page, '/same.html');
+    await expect.poll(() => highlight(f, 'aq-current'), { timeout: 10000 }).toEqual(['ship the pilot to three sites']);
+    await page.waitForTimeout(2500); // the first reveal has settled
+    await f.evaluate(() => scrollTo(0, 2500));
+    await page.waitForTimeout(2500); // the ticker forces a re-read every second
+    expect(await f.evaluate(() => scrollY)).toBeGreaterThan(2000);
+    await page.close();
+  }, 60000);
+
+  it('uses the hooks of a page on its own origin', async () => {
+    const page = await browser.newPage();
+    await page.goto(`${A}/v/own-canvas.html`);
+    const f = await frameOf(page, '/same-canvas.html');
+    await page.waitForTimeout(500);
+    await f.evaluate(() => dispatchEvent(new Event('annoquest:selectionchange')));
+    await page.getByRole('button', { name: 'Comment on this' }).click({ timeout: 10000 });
+    await page.locator('.selection textarea').fill('Box A again.');
+    await page.getByRole('button', { name: 'Save comment' }).click();
+    await expect.poll(() => f.evaluate(() => (window as unknown as { __painted: Array<{ extras: unknown[] }> }).__painted.some((s) => s.extras.length === 1)), { timeout: 10000 }).toBe(true);
+    expect(await page.locator('.unplaced').count()).toBe(0);
+    await page.close();
+  }, 60000);
+
+  it('detaches when a page with an agent goes to a page without one', async () => {
+    const page = await browser.newPage();
+    await page.goto(`${A}/v/remote-app.html`);
+    await page.waitForSelector('button.primary', { timeout: 15000 });
+    await page.click('button.primary');
+    const f = await frameOf(page, '/app.html');
+    await expect.poll(() => highlight(f, 'aq-current'), { timeout: 10000 }).toEqual(['ship the pilot to three sites']);
+    await f.evaluate((u) => (location.href = u), `${B}/plain.html`);
+    await expect.poll(() => page.locator('.doc-detached').count(), { timeout: 10000 }).toBeGreaterThan(0);
+    await page.close();
+  }, 60000);
+
+  it('asks before continuing another device\'s comments from a resume link, and can go back', async () => {
+    const page = await browser.newPage();
+    const key = 'resumeKey0123456789';
+    await page.goto(`${A}/v/remote-app.html#aqk=${key}`);
+    await page.waitForSelector('.resume-offer', { timeout: 15000 });
+    expect(page.url()).not.toContain('aqk=');
+    const adopted = () => page.evaluate(() => localStorage.getItem('annoquest:device:remote-app'));
+    // No: nothing changes.
+    await page.getByRole('button', { name: /No, keep/ }).click();
+    expect(await page.locator('.resume-offer').count()).toBe(0);
+    expect(await adopted()).toBeNull();
+    // Yes: this request continues as that device, and the panel says so, with a way back.
+    await page.goto('about:blank');
+    await page.goto(`${A}/v/remote-app.html#aqk=${key}`);
+    await page.getByRole('button', { name: 'Continue them here' }).click();
+    await expect.poll(adopted, { timeout: 10000 }).toBe(key);
+    await page.getByRole('button', { name: /Go back/ }).click({ timeout: 10000 });
+    await expect.poll(adopted, { timeout: 10000 }).toBeNull();
     await page.close();
   }, 60000);
 });

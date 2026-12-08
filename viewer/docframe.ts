@@ -263,12 +263,21 @@ export class DocFrame {
     // A big page is still laying out (images decoding, details opening) when this runs,
     // so the first scroll can land short. Look again, and re-aim if the passage is not in view.
     const target = a.range ?? el;
+    // ...unless the reader takes over: their own scrolling wins.
+    let reader = false;
+    const took = () => void (reader = true);
+    for (const t of ['wheel', 'touchstart', 'keydown', 'pointerdown']) this.win.addEventListener(t, took, { once: true, passive: true });
     const settle = (n: number) =>
       setTimeout(() => {
-        const r = target.getBoundingClientRect();
-        const v = this.surface.viewport();
-        if (r.bottom < v.top || r.top > v.bottom) el.scrollIntoView({ block: 'center' });
-        if (n > 0) settle(n - 1);
+        if (reader) return;
+        try {
+          const r = target.getBoundingClientRect();
+          const v = this.surface.viewport();
+          if (r.bottom < v.top || r.top > v.bottom) el.scrollIntoView({ block: 'center' });
+          if (n > 0) settle(n - 1);
+        } catch {
+          /* the frame went to another page meanwhile */
+        }
       }, 500);
     settle(3);
   }

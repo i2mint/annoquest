@@ -13,7 +13,7 @@
  */
 import type { Target } from '../src/spec';
 import { placementOf, type DocFrame, type Placeable } from './docframe';
-import { AGENT_WAIT_MS, PROTOCOL, readFromAgent, wrap, type PageInfo, type PaintState, type Placement, type ToAgent } from './protocol';
+import { AGENT_WAIT_MS, PROTOCOL, readFromAgent, readTarget, wrap, type PageInfo, type PaintState, type Placement, type ToAgent } from './protocol';
 
 export interface DocSurface {
   readonly kind: 'local' | 'remote';
@@ -56,26 +56,61 @@ function hitAt(frame: DocFrame, state: PaintState | null, ev: MouseEvent): { ite
   return extra ? { extra } : null;
 }
 
+/**
+ * A page's own anchoring, for content whose text is not in the DOM (a canvas, a PDF viewer, a
+ * media player): the page sets `window.annotationHooks` and signals with DOM events
+ * (`annoquest:selectionchange`, `annoquest:pick`). Used wherever the page runs: driven directly
+ * (a same-origin live frame) or through its agent.
+ */
+export interface AnnotationHooks {
+  /** The reader's selection, in the page's own terms (a W3C selector in `target.selector`). */
+  describe?(): { target: Target; text: string } | null;
+  /** Draw highlights for the state; say which comments it placed (the others are "couldn't place"). */
+  paint?(state: PaintState): { placed?: string[]; anchors?: Record<string, Placement> } | void;
+  /** Bring a passage into view; true (or nothing) when it did. */
+  reveal?(target: Target, id: string): boolean | void;
+}
+
 export interface LocalOptions {
   /** A live page: its content changes after load; passages are found again once it settles. */
   live?: boolean;
   /** The page as a page (address, title, language), read again after it re-renders. */
   page?: () => PageInfo | null;
+  /** The page's own hooks, read at each use (a page may register them after load). */
+  hooks?: () => AnnotationHooks | undefined;
 }
 
+/** Whether a target is in the page's own terms only (no quote or section for the DOM to find). */
+const domless = (t: Target | undefined) => !!t?.selector && !t.quote && !t.section;
+
 /** A document the code can reach, driven directly. */
-export function localSurface(frame: DocFrame, events: SurfaceEvents, { live = false, page }: LocalOptions = {}): DocSurface {
+export function localSurface(frame: DocFrame, events: SurfaceEvents, { live = false, page, hooks }: LocalOptions = {}): DocSurface {
   let state: PaintState | null = null;
   let unplaced: string[] = [];
+  let hooked: { placed: Set<string>; anchors: Record<string, Placement> } = { placed: new Set(), anchors: {} };
   let seen = '';
+  let lastPage = '';
   const report = () => {
     const p = page?.();
-    if (p) events.onPage(p);
+    if (!p) return;
+    // Only a change is reported: a busy page is read again every second.
+    const key = JSON.stringify(p);
+    if (key === lastPage) return;
+    lastPage = key;
+    events.onPage(p);
+  };
+  const anchorOf = (item: Placeable): Placement => {
+    const h = hooked.anchors[item.id];
+    if (h) return h;
+    try {
+      return placementOf(frame.anchor(item));
+    } catch {
+      return { how: 'missing' }; // the document went away (the frame navigated)
+    }
   };
   const changed = () => {
-    // Only a real change is reported: a busy page is read again every second, mostly unchanged.
     const now = JSON.stringify([unplaced, state?.items.map((i) => {
-      const a = frame.anchor(i);
+      const a = anchorOf(i);
       return [a.how, a.passageHash];
     })]);
     if (now !== seen) {
@@ -83,9 +118,32 @@ export function localSurface(frame: DocFrame, events: SurfaceEvents, { live = fa
       events.onChange();
     }
   };
+  const paintHooks = () => {
+    hooked = { placed: new Set(), anchors: {} };
+    const h = hooks?.();
+    if (!h?.paint || !state) return;
+    try {
+      const got = h.paint(state);
+      const placed = Array.isArray(got?.placed) ? got.placed.filter((x): x is string => typeof x === 'string') : [];
+      const anchors: Record<string, Placement> = {};
+      for (const [id, a] of Object.entries((got && typeof got.anchors === 'object' && got.anchors) || {})) if (a && typeof a.how === 'string') anchors[id] = a;
+      hooked = { placed: new Set(placed), anchors };
+    } catch (e) {
+      console.warn('[annoquest] annotationHooks.paint failed:', e);
+    }
+  };
   const doPaint = () => {
     if (!state) return;
-    unplaced = frame.paint(state.items, { current: state.current, done: new Set(state.done), extras: state.extras }).unplaced;
+    let dom: string[] = [];
+    try {
+      dom = frame.paint(state.items, { current: state.current, done: new Set(state.done), extras: state.extras }).unplaced;
+    } catch {
+      return; // the document went away (the frame navigated): its new surface paints
+    }
+    paintHooks();
+    // A comment is unplaced when nothing placed it: not the DOM, not the page's hooks.
+    const selectorOnly = state.extras.filter((x) => domless(x.target)).map((x) => x.id);
+    unplaced = [...dom, ...selectorOnly].filter((id) => !hooked.placed.has(id));
     changed();
   };
   const onClick = (e: Event) => {
@@ -93,15 +151,39 @@ export function localSurface(frame: DocFrame, events: SurfaceEvents, { live = fa
     if (hit) events.onPick(hit);
   };
   const onSelect = () => events.onSelection(frame.selection());
+  // The page's own selection and clicks, when it anchors through hooks.
+  const onHookSelect = () => {
+    let s: { target: Target; text: string } | null = null;
+    try {
+      s = hooks?.()?.describe?.() ?? null;
+    } catch (e) {
+      console.warn('[annoquest] annotationHooks.describe failed:', e);
+    }
+    const target = s ? readTarget(s.target) : null;
+    events.onSelection(target && s && typeof s.text === 'string' ? { target, text: s.text.slice(0, 20_000) } : null);
+  };
+  const onHookPick = (e: Event) => {
+    const d = (e as CustomEvent<{ item?: unknown; extra?: unknown }>).detail;
+    if (d && typeof d.item === 'string') events.onPick({ item: d.item });
+    else if (d && typeof d.extra === 'string') events.onPick({ extra: d.extra });
+  };
   frame.surface.body.addEventListener('click', onClick);
   frame.doc.addEventListener('selectionchange', onSelect);
+  if (hooks) {
+    frame.win.addEventListener('annoquest:selectionchange', onHookSelect);
+    frame.win.addEventListener('annoquest:pick', onHookPick);
+  }
   let watcher: MutationObserver | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** When the page first changed since it was last read (0: it has not). */
   let since = 0;
   const reread = () => {
     since = 0;
-    frame.refresh();
+    try {
+      frame.refresh();
+    } catch {
+      return;
+    }
     report(); // an app's title follows its route
     doPaint(); // re-painted, not scrolled: the reader may be exploring it
   };
@@ -117,18 +199,39 @@ export function localSurface(frame: DocFrame, events: SurfaceEvents, { live = fa
   report();
   return {
     kind: 'local',
-    anchor: (item) => placementOf(frame.anchor(item)),
+    anchor: anchorOf,
     paint(next) {
       state = next;
       doPaint();
     },
-    reveal: (item) => frame.reveal(item),
+    reveal(item) {
+      const h = hooks?.();
+      const where = anchorOf(item);
+      if (h?.reveal && item.target && (domless(item.target) || where.how === 'missing' || where.how === 'none')) {
+        try {
+          if (h.reveal(item.target, item.id) !== false) return;
+        } catch (e) {
+          console.warn('[annoquest] annotationHooks.reveal failed:', e);
+        }
+      }
+      try {
+        frame.reveal(item);
+      } catch {
+        /* the document went away */
+      }
+    },
     unplaced: () => unplaced,
     dispose() {
       clearTimeout(timer);
       watcher?.disconnect();
-      frame.surface.body.removeEventListener('click', onClick);
-      frame.doc.removeEventListener('selectionchange', onSelect);
+      try {
+        frame.surface.body.removeEventListener('click', onClick);
+        frame.doc.removeEventListener('selectionchange', onSelect);
+        frame.win.removeEventListener('annoquest:selectionchange', onHookSelect);
+        frame.win.removeEventListener('annoquest:pick', onHookPick);
+      } catch {
+        /* the document went away with its listeners */
+      }
     },
   };
 }
@@ -141,47 +244,81 @@ export interface Peer {
   post(message: unknown): void;
 }
 
+/** A page address without its fragment (unless it is an in-app route, `#/…`), to tell pages apart. */
+function pageOfUrl(u: string): string {
+  const i = u.indexOf('#');
+  return i === -1 || /^#[/!]/.test(u.slice(i)) ? u : u.slice(0, i);
+}
+
 /**
- * A page reached through its agent. `listen` delivers the agent's messages (already checked to
- * come from the frame's window); the caller owns that listener and hands each message to
- * `receive`. Placements are kept from the agent's last report.
+ * A page reached through its agent. The caller listens to the frame (only its window) and hands
+ * each message to `receive`. Placements are kept from the agent's last report. A fresh agent (the
+ * page reloaded, or the frame went to another page) is connected, but is sent nothing until it is
+ * ready and says which page it is: the last state is painted again only on the same page; another
+ * page waits for the guide to paint it for that page (`onPage`).
  */
-export function remoteSurface(peer: Peer, events: SurfaceEvents): DocSurface & { receive(data: unknown): void } {
+export function remoteSurface(peer: Peer, events: SurfaceEvents): DocSurface & { receive(data: unknown): void; left(): void } {
   let anchors: Record<string, Placement> = {};
   let unplaced: string[] = [];
   let state: PaintState | null = null;
   let pendingReveal: string | null = null;
+  /** The page the agent last said it is, and whether it is connected now. */
+  let pageUrl: string | null = null;
+  let connected = false;
   const send = (m: ToAgent) => peer.post(wrap(m));
+  const clear = () => {
+    anchors = {};
+    unplaced = [];
+    state = null;
+    events.onChange();
+  };
   return {
     kind: 'remote',
     anchor: (item) => anchors[item.id] ?? null,
     paint(next) {
       state = next;
+      if (!connected) return;
       send({ type: 'paint', state: next });
       if (pendingReveal) send({ type: 'reveal', item: pendingReveal });
       pendingReveal = null;
     },
     reveal(item) {
-      if (state) send({ type: 'reveal', item: item.id });
+      if (state && connected) send({ type: 'reveal', item: item.id });
       else pendingReveal = item.id;
     },
     unplaced: () => unplaced,
     dispose() {
       state = null;
+      connected = false;
+    },
+    /** The frame no longer shows a page with an agent. */
+    left() {
+      connected = false;
+      pageUrl = null;
+      clear();
     },
     receive(data) {
       const m = readFromAgent(data);
       if (!m) return;
+      if (m.type === 'hello') {
+        // A fresh agent: connect it, and send it nothing more until it is ready.
+        connected = false;
+        if (m.protocol === PROTOCOL) send({ type: 'connect', protocol: PROTOCOL });
+        return;
+      }
+      if (m.type === 'ready') {
+        connected = true;
+        const same = pageUrl !== null && pageOfUrl(m.page.url) === pageUrl;
+        pageUrl = pageOfUrl(m.page.url);
+        if (same && state) send({ type: 'paint', state });
+        else if (!same) clear();
+        events.onPage(m.page);
+        return;
+      }
+      if (!connected) return;
       switch (m.type) {
-        case 'hello':
-          // The page was reloaded or followed a link: a fresh agent. Connect it and paint again.
-          if (m.protocol === PROTOCOL) send({ type: 'connect', protocol: PROTOCOL });
-          return;
-        case 'ready':
-          events.onPage(m.page);
-          if (state) send({ type: 'paint', state });
-          return;
         case 'page':
+          pageUrl = pageOfUrl(m.page.url);
           return events.onPage(m.page);
         case 'placement':
           anchors = m.anchors;

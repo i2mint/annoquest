@@ -38,7 +38,8 @@ describe('protocol: messages are checked, both ways', () => {
     expect(readFromAgent({ annoquest: 2, type: 'hello', protocol: 2, capabilities: [] })).toBeNull();
     expect(readFromAgent({ annoquest: PROTOCOL, type: 'eval', code: '1' })).toBeNull();
     expect(readFromAgent({ annoquest: PROTOCOL, type: 'page', page: { url: 'x'.repeat(5000) } })).toBeNull();
-    expect(readFromAgent({ annoquest: PROTOCOL, type: 'placement', anchors: { a: { how: 'everywhere' } }, unplaced: [] })).toBeNull();
+    // A bad placement entry is dropped, the rest kept.
+    expect(readFromAgent({ annoquest: PROTOCOL, type: 'placement', anchors: { a: { how: 'everywhere' }, b: { how: 'exact' } }, unplaced: ['x', 7] })).toEqual({ type: 'placement', anchors: { b: { how: 'exact' } }, unplaced: ['x'] });
     expect(readFromAgent({ annoquest: PROTOCOL, type: 'activity', depth: 7 })).toBeNull();
     expect(readToAgent({ annoquest: PROTOCOL, type: 'paint', state: { items: 'all', done: [], extras: [] } })).toBeNull();
     expect(readTarget({ quote: { exact: '' } })).toBeNull();
@@ -62,26 +63,48 @@ describe('remote surface', () => {
     return { s, sent, seen };
   };
 
-  it('connects a fresh agent, paints again once it is ready, and keeps its placements', () => {
+  it('sends nothing until the agent is ready, then paints and keeps its placements', () => {
     const { s, sent, seen } = setup();
     const state = { items: [{ id: 'ship', target: { quote: { exact: 'ship' } } }], done: [], extras: [] };
     s.paint(state);
     s.receive(wrap({ type: 'hello', protocol: PROTOCOL, capabilities: [] }));
-    expect(sent.at(-1)).toEqual(wrap({ type: 'connect', protocol: PROTOCOL }));
+    expect(sent).toEqual([wrap({ type: 'connect', protocol: PROTOCOL })]);
     s.receive(wrap({ type: 'ready', page: { url: 'https://example.org/a', title: 'A' }, capabilities: [] }));
     expect(seen.page).toEqual([{ url: 'https://example.org/a', title: 'A' }]);
+    s.paint(state); // the guide paints for the page it was told of
     expect(sent.at(-1)).toEqual(wrap({ type: 'paint', state }));
     expect(s.anchor({ id: 'ship' })).toBeNull();
     s.receive(wrap({ type: 'placement', anchors: { ship: { how: 'exact', passage: 'ship' } }, unplaced: ['x1'] }));
     expect(s.anchor({ id: 'ship' })).toEqual({ how: 'exact', passage: 'ship' });
     expect(s.unplaced()).toEqual(['x1']);
-    expect(seen.change).toHaveLength(1);
   });
 
-  it('holds a reveal until there is something painted, and ignores junk', () => {
+  it('paints a reloaded page again, but sends another page nothing until the guide paints it', () => {
+    const { s, sent } = setup();
+    const state = { items: [{ id: 'ship' }], done: [], extras: [{ id: 'x1', target: { quote: { exact: 'two weeks' } } }] };
+    s.receive(wrap({ type: 'ready', page: { url: 'https://example.org/a' }, capabilities: [] }));
+    s.paint(state);
+    s.receive(wrap({ type: 'placement', anchors: { ship: { how: 'exact' } }, unplaced: [] }));
+    // Reloaded: same page, painted again.
+    s.receive(wrap({ type: 'hello', protocol: PROTOCOL, capabilities: [] }));
+    s.receive(wrap({ type: 'ready', page: { url: 'https://example.org/a#top' }, capabilities: [] }));
+    expect(sent.at(-1)).toEqual(wrap({ type: 'paint', state }));
+    // Another page: the old state and placements are dropped, nothing is sent to it.
+    const before = sent.length;
+    s.receive(wrap({ type: 'hello', protocol: PROTOCOL, capabilities: [] }));
+    s.receive(wrap({ type: 'ready', page: { url: 'https://example.org/b' }, capabilities: [] }));
+    expect(sent.slice(before)).toEqual([wrap({ type: 'connect', protocol: PROTOCOL })]);
+    expect(s.anchor({ id: 'ship' })).toBeNull();
+    // Messages from an agent that is not ready are ignored.
+    s.receive(wrap({ type: 'hello', protocol: PROTOCOL, capabilities: [] }));
+    s.receive(wrap({ type: 'selection', selection: { target: { quote: { exact: 'x' } }, text: 'x' } }));
+  });
+
+  it('holds a reveal until connected and painted, and ignores junk', () => {
     const { s, sent, seen } = setup();
     s.reveal({ id: 'ship' });
     expect(sent).toEqual([]);
+    s.receive(wrap({ type: 'ready', page: { url: 'https://example.org/a' }, capabilities: [] }));
     s.paint({ items: [{ id: 'ship' }], done: [], extras: [] });
     expect(sent.at(-1)).toEqual(wrap({ type: 'reveal', item: 'ship' }));
     s.receive({ annoquest: PROTOCOL, type: 'selection', selection: { target: 'nope', text: 'x' } });

@@ -35,6 +35,9 @@ export interface ViewerState {
   /** This browser's device id, when the server reads the reader's comments back by it: what a resume link carries. */
   device: string | null;
   setDevice(device: string | null): void;
+  /** A resume link's device key, waiting for the reader's yes; and whether this browser already continues another device here. */
+  resume: { offer?: string; adopted?: boolean };
+  setResume(r: { offer?: string; adopted?: boolean }): void;
   /** In a review group (`?g=`): the group's name, and every member's comments as last read from the server. */
   group: { name: string; logs: ReaderLog[] } | null;
   setGroup(group: { name: string; logs: ReaderLog[] } | null): void;
@@ -88,6 +91,8 @@ export const useViewer = create<ViewerState>()(
     group: null,
     device: null,
     setDevice: (device) => set((s) => void (s.device = device)),
+    resume: {},
+    setResume: (r) => set((s) => void (s.resume = { ...s.resume, ...r })),
     setGroup: (group) => set((s) => void (s.group = group as typeof s.group)),
     resolve: (extraId, resolved) =>
       set((s) => {
@@ -161,7 +166,13 @@ export const useViewer = create<ViewerState>()(
         x.rev = (x.rev ?? 0) + 1;
         s.responses!.updatedAt = x.at;
       }),
-    setPage: (doc, page) => set((s) => void (s.pages[doc] = page)),
+    setPage: (doc, page) =>
+      set((s) => {
+        // Unchanged: no new state (a busy page reports itself again every second).
+        const was = s.pages[doc];
+        if (was && was.url === page.url && was.title === page.title) return;
+        s.pages[doc] = page;
+      }),
     removeExtra: (id) =>
       set((s) => {
         if (!s.responses) return;

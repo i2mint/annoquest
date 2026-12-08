@@ -162,6 +162,12 @@ export const en = {
   copyResumeLink: 'Copy my private link',
   resumeCopied: 'Link copied ✓',
   resumeWarning: 'Anyone with this link can read and change your comments here: keep it to yourself.',
+  resumeCopyThis: 'Copy this link:',
+  resumeAsk: 'This link continues comments made on another device. Continue them here? What this browser already wrote stays saved under this browser.',
+  resumeYes: 'Continue them here',
+  resumeNo: 'No, keep this browser’s',
+  resumeAdopted: 'This browser continues comments from another device.',
+  resumeUndo: 'Go back to this browser’s own',
 };
 
 export type Messages = typeof en;
@@ -289,6 +295,12 @@ export const fr: Messages = {
   copyResumeLink: 'Copier mon lien privé',
   resumeCopied: 'Lien copié ✓',
   resumeWarning: 'Toute personne ayant ce lien peut lire et modifier vos commentaires ici : gardez-le pour vous.',
+  resumeCopyThis: 'Copiez ce lien :',
+  resumeAsk: 'Ce lien reprend des commentaires faits sur un autre appareil. Les continuer ici ? Ce que ce navigateur a déjà écrit reste enregistré sous ce navigateur.',
+  resumeYes: 'Les continuer ici',
+  resumeNo: 'Non, garder ceux de ce navigateur',
+  resumeAdopted: 'Ce navigateur continue des commentaires d’un autre appareil.',
+  resumeUndo: 'Revenir à ceux de ce navigateur',
 };
 
 /** Every catalogue, by language (the list is `LANGS` in `src/lang.ts`; a missing one fails the type check). */

@@ -3,11 +3,13 @@
  * origin's storage (no fingerprinting; see docs/design.md, "Identity"). Where
  * storage is refused (a private window, a sandbox), it lasts for this page load.
  *
- * The device id is also what the server reads a reader's own events back by, so it is a
- * bearer secret: whoever holds it can read and add to that reader's comments. The **resume
- * link** (`resumeLink`) carries it in the URL fragment (`#aqk=`, never sent to a server) so a
- * reader can continue on another device; opening it adopts the id for that one request on the
- * new browser (`takeResumeKey`, `adoptDevice`) and takes it out of the address bar.
+ * The device id is also what the server reads a reader's own events back by (it is sent as
+ * `?device=` when reading them), so it is a bearer secret: whoever holds it can read and add to
+ * that reader's comments. The **resume link** (`resumeLink`) carries it in the URL fragment
+ * (`#aqk=`, which the browser does not send with the page request) so a reader can continue on
+ * another device. Opening it takes the key out of the address bar (`takeResumeKey`; the browser's
+ * history may still hold it) and, only once the reader agrees, uses it for that one request on
+ * this browser (`adoptDevice`); `forgetDevice` goes back to this browser's own.
  */
 import { newId } from '../src/request';
 
@@ -40,6 +42,24 @@ export function adoptDevice(id: string, scope: string, storage: () => Storage = 
     storage().setItem(`${KEY}:${scope}`, id);
   } catch {
     memo = id; // storage refused: this page load only
+  }
+}
+
+/** Go back to this browser's own device id for one request. */
+export function forgetDevice(scope: string, storage: () => Storage = () => localStorage): void {
+  try {
+    storage().removeItem(`${KEY}:${scope}`);
+  } catch {
+    memo = undefined;
+  }
+}
+
+/** Whether this browser uses another device's id for a request (from a resume link). */
+export function adoptedFor(scope: string, storage: () => Storage = () => localStorage): boolean {
+  try {
+    return valid(storage().getItem(`${KEY}:${scope}`));
+  } catch {
+    return false;
   }
 }
 

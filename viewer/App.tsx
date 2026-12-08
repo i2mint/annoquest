@@ -185,8 +185,8 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
           <div className="panel-body">
             {selectionBox}
             <Freeform request={request} />
-            <Unplaced ids={unplacedIds} extras={extras} onFocused={setFocused} />
-            {group ? <Discussion focused={focused} onFocused={setFocused} /> : <Comments docs={request.documents} focused={focused} onFocused={setFocused} />}
+            <Unplaced ids={unplacedIds} extras={extras} focused={focused} onFocused={setFocused} />
+            {group ? <Discussion focused={focused} onFocused={setFocused} /> : <Comments docs={request.documents} focused={focused} onFocused={setFocused} skip={unplacedIds} />}
             <KeepMine request={request} unplaced={unplacedIds} />
           </div>
         ) : (
@@ -209,8 +209,8 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
           {view === 'done' && <Done request={request} items={items} sink={sink} />}
           {selectionBox}
           {view !== 'intro' && <ItemList items={items} request={request} mode={mode} />}
-          {view !== 'intro' && request.allowExtra && <Unplaced ids={unplacedIds} extras={extras} onFocused={setFocused} />}
-          {view !== 'intro' && request.allowExtra && (group ? <Discussion focused={focused} onFocused={setFocused} /> : <Comments docs={request.documents} focused={focused} onFocused={setFocused} />)}
+          {view !== 'intro' && request.allowExtra && <Unplaced ids={unplacedIds} extras={extras} focused={focused} onFocused={setFocused} />}
+          {view !== 'intro' && request.allowExtra && (group ? <Discussion focused={focused} onFocused={setFocused} /> : <Comments docs={request.documents} focused={focused} onFocused={setFocused} skip={unplacedIds} />)}
           {view !== 'intro' && <KeepMine request={request} unplaced={unplacedIds} />}
           {view !== 'intro' && view !== 'done' && (
             <button className="link-btn finish" onClick={() => setView('done')}>
@@ -894,26 +894,28 @@ function Freeform({ request }: { request: Request }) {
  * Comments whose passage the page no longer has (it changed since they were made): listed here with
  * their quote, never dropped silently. Opening one shows it in the comments below.
  */
-function Unplaced({ ids, extras, onFocused }: { ids: Set<string>; extras: Extra[]; onFocused: (id: string | null) => void }) {
+function Unplaced({ ids, extras, focused, onFocused }: { ids: Set<string>; extras: Extra[]; focused: string | null; onFocused: (id: string | null) => void }) {
   const t = useT();
+  const own = useViewer((s) => s.responses?.extras ?? []);
   const lost = extras.filter((x) => ids.has(x.id));
   if (!lost.length) return null;
+  const mine = new Set(own.map((x) => x.id));
   return (
     <section className="comments unplaced" aria-label={t.unplaced(lost.length)}>
       <h3>{t.unplaced(lost.length)}</h3>
       <p className="hint">{t.unplacedHint}</p>
       <ul>
-        {lost.map((x) => (
-          <li key={x.id} className="comment">
-            <p className="quote">“{(x.target.quote?.exact ?? '').slice(0, 140)}”</p>
-            <p className="text">
-              {x.comment}{' '}
-              <button className="link-btn" onClick={() => onFocused(x.id)}>
-                {t.edit}
-              </button>
-            </p>
-          </li>
-        ))}
+        {lost.map((x) =>
+          // The reader's own: edited here (they are left out of "Your comments" below). Another reader's: shown.
+          mine.has(x.id) ? (
+            <CommentRow key={x.id} x={x} elsewhere={false} open={focused === x.id} onOpen={(on) => onFocused(on ? x.id : null)} />
+          ) : (
+            <li key={x.id} className="comment">
+              <p className="quote">“{(x.target.quote?.exact ?? '').slice(0, 140)}”</p>
+              <p className="text">{x.comment}</p>
+            </li>
+          ),
+        )}
       </ul>
     </section>
   );
@@ -969,8 +971,9 @@ function KeepMine({ request, unplaced }: { request: Request; unplaced: Set<strin
 }
 
 /** The reader's own comments: this page's first, each one editable and removable. */
-function Comments({ docs, focused, onFocused }: { docs: Doc[]; focused: string | null; onFocused: (id: string | null) => void }) {
-  const extras = useViewer((s) => s.responses?.extras ?? []);
+function Comments({ docs, focused, onFocused, skip }: { docs: Doc[]; focused: string | null; onFocused: (id: string | null) => void; skip: Set<string> }) {
+  const all = useViewer((s) => s.responses?.extras ?? []);
+  const extras = all.filter((x) => !skip.has(x.id)); // listed above, under "couldn't place"
   const pages = useViewer((s) => s.pages);
   const t = useT();
   if (!extras.length) return null;

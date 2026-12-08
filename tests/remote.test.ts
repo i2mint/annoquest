@@ -204,6 +204,9 @@ describe.skipIf(!haveBuild)('a sandboxed page on another origin, through its age
     // The page re-renders without that passage: the comment is not dropped, it is listed as unplaced.
     await f.evaluate(() => (window as unknown as { rerender: (t: string) => void }).rerender('We will ship the pilot to three sites soon.'));
     await expect.poll(() => page.locator('.unplaced').textContent(), { timeout: 10000 }).toContain('Too tight.');
+    // Listed once, and still editable there.
+    expect(await page.locator('section.comments:not(.unplaced)').count()).toBe(0);
+    expect(await page.locator('.unplaced').getByRole('button', { name: 'edit' }).count()).toBe(1);
     expect(await page.locator('.keep').textContent()).toContain('Download my comments');
     expect(errors).toEqual([]);
     await page.close();

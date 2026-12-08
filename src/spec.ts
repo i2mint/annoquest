@@ -50,7 +50,17 @@ export const DocumentSource = z.discriminatedUnion('kind', [
    * scripts can reach the viewer, as any page on that origin already can. Passages are re-found
    * whenever the page re-renders.
    */
-  z.object({ kind: z.literal('url'), url: z.string().min(1), scripts: z.boolean().optional() }),
+  z.object({
+    kind: z.literal('url'),
+    url: z.string().min(1),
+    scripts: z.boolean().optional(),
+    /**
+     * The page carries the annoquest agent (`annoquest/agent.js`): it is framed isolated (its scripts
+     * run, in an opaque origin, never the viewer's) and annotated over `postMessage`. When no agent
+     * answers, `fallback` (e.g. the content proxy's script-less copy) is shown instead.
+     */
+    agent: z.object({ fallback: z.string().min(1).optional() }).optional(),
+  }),
   /** A snapshot baked into the request page. */
   z.object({ kind: z.literal('inline'), html: z.string(), baseUrl: z.string().optional() }),
 ]);
@@ -75,10 +85,24 @@ export const Quote = z.object({
 });
 export type Quote = z.infer<typeof Quote>;
 
+/**
+ * A W3C Web Annotation selector a page's own hooks understand, for content whose text is not in
+ * the DOM (a canvas, a PDF page, a media timeline): `FragmentSelector` (e.g. `page=3&viewrect=…`,
+ * `t=12,15`) or `SvgSelector` (an SVG shape). The viewer stores it; only the page interprets it.
+ */
+export const Selector = z.object({
+  type: z.enum(['FragmentSelector', 'SvgSelector']),
+  value: z.string().min(1).max(4000),
+  conformsTo: z.string().max(200).optional(),
+});
+export type Selector = z.infer<typeof Selector>;
+
 export const Target = z.object({
   /** An element id in the document (a section, a `<details>`, a heading). Scopes the quote search. */
   section: z.string().optional(),
   quote: Quote.optional(),
+  /** Where the passage is, in the page's own terms (see `Selector`); a quote, when given, is what it says. */
+  selector: Selector.optional(),
 });
 export type Target = z.infer<typeof Target>;
 

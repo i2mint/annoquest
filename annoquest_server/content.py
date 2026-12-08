@@ -124,7 +124,14 @@ VIEWER_LANGS = ("en", "fr")
 
 
 def content_link(
-    secret: bytes, url: str, *, viewer: str, reader: str | None = None, lang: str | None = None, group: str | None = None
+    secret: bytes,
+    url: str,
+    *,
+    viewer: str,
+    reader: str | None = None,
+    lang: str | None = None,
+    group: str | None = None,
+    agent: bool = False,
 ) -> str:
     """The link to send: ``viewer`` with the page, its site's token, and optionally a reader id and
     the viewer's language (``lang``, e.g. ``"fr"``; without it the viewer follows the page's
@@ -132,7 +139,11 @@ def content_link(
 
     With ``group``, the link joins that review group (``g=`` and its token ``gt=``): everyone
     holding a link of the group sees, answers and resolves the group's comments. Without it a
-    reader sees only their own comments."""
+    reader sees only their own comments.
+
+    With ``agent``, the page carries the annoquest agent (``agent.js``, served beside the viewer):
+    the viewer frames the page itself, isolated with its scripts running, and annotates it through
+    the agent; when no agent answers it shows the proxy's script-less copy, as without ``agent``."""
     if lang and lang.strip().lower().replace("_", "-").split("-")[0] not in VIEWER_LANGS:
         raise ValueError(f"lang {lang!r}: the viewer speaks {', '.join(VIEWER_LANGS)}")
     params = {"content": url, "t": site_token(secret, url)}
@@ -140,6 +151,8 @@ def content_link(
         params["reader"] = reader
     if lang:
         params["lang"] = lang
+    if agent:
+        params["agent"] = "1"
     if group:
         if not valid_group(group):
             raise ValueError(f"group {group!r}: use letters, digits, '_', '.' or '-' (at most 64)")

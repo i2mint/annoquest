@@ -120,6 +120,11 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
 .discussion .comment.resolved { opacity: 0.65; }
 .discussion .comment.resolved:focus-within, .discussion .comment.resolved.open { opacity: 1; }
 .danger { color: var(--blk); margin-left: auto; }
+/* Comments the page no longer has a place for: kept, and marked. */
+.unplaced .comment { border-style: dashed; border-color: var(--att, var(--line)); }
+.keep { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 4px; }
+.keep p { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
+.keep .hint { font-size: 12px; }
 
 @media (max-width: 760px) {
   .layout.freeform { grid-template-rows: 60vh minmax(0, 1fr); }

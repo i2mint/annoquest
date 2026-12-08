@@ -32,6 +32,9 @@ export interface ViewerState {
   seen: Record<string, string | undefined>;
   /** The page each document's frame shows now (the reader may have followed links): original address and title. */
   pages: Record<string, { url: string; title?: string } | undefined>;
+  /** This browser's device id, when the server reads the reader's comments back by it: what a resume link carries. */
+  device: string | null;
+  setDevice(device: string | null): void;
   /** In a review group (`?g=`): the group's name, and every member's comments as last read from the server. */
   group: { name: string; logs: ReaderLog[] } | null;
   setGroup(group: { name: string; logs: ReaderLog[] } | null): void;
@@ -83,6 +86,8 @@ export const useViewer = create<ViewerState>()(
     seen: {},
     pages: {},
     group: null,
+    device: null,
+    setDevice: (device) => set((s) => void (s.device = device)),
     setGroup: (group) => set((s) => void (s.group = group as typeof s.group)),
     resolve: (extraId, resolved) =>
       set((s) => {

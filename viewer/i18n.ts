@@ -151,6 +151,17 @@ export const en = {
   reopen: 'Reopen',
   resolvedBy: (who: string) => `Resolved by ${who}`,
   replies: (n: number) => `${n} ${plural(n, 'reply', 'replies')}`,
+  // Never losing a comment
+  unplaced: (n: number) => `Couldn't place (${n})`,
+  unplacedHint: 'The page has changed since: these passages are no longer in it. The comments are kept.',
+  keepTitle: 'Keep a copy',
+  downloadMine: 'Download my comments',
+  asMarkdown: 'Markdown',
+  asJson: 'JSON',
+  resumeTitle: 'Continue on another device',
+  copyResumeLink: 'Copy my private link',
+  resumeCopied: 'Link copied ✓',
+  resumeWarning: 'Anyone with this link can read and change your comments here: keep it to yourself.',
 };
 
 export type Messages = typeof en;
@@ -268,6 +279,16 @@ export const fr: Messages = {
   reopen: 'Rouvrir',
   resolvedBy: (who) => `Traité par ${who}`,
   replies: (n) => `${n} ${plural(n, 'réponse', 'réponses')}`,
+  unplaced: (n) => `Impossible à replacer (${n})`,
+  unplacedHint: 'La page a changé depuis : ces passages n’y figurent plus. Les commentaires sont conservés.',
+  keepTitle: 'Garder une copie',
+  downloadMine: 'Télécharger mes commentaires',
+  asMarkdown: 'Markdown',
+  asJson: 'JSON',
+  resumeTitle: 'Continuer sur un autre appareil',
+  copyResumeLink: 'Copier mon lien privé',
+  resumeCopied: 'Lien copié ✓',
+  resumeWarning: 'Toute personne ayant ce lien peut lire et modifier vos commentaires ici : gardez-le pour vous.',
 };
 
 /** Every catalogue, by language (the list is `LANGS` in `src/lang.ts`; a missing one fails the type check). */

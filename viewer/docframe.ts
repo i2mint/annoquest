@@ -11,6 +11,10 @@
  */
 import { describeQuote, findQuote, indexText, matchToRange, positionOf, passageHash, sectionSpan, sliceIndex, type TextIndex } from '../src/anchor';
 import type { Item, Quote, Target } from '../src/spec';
+import type { Placement } from './protocol';
+
+/** What the guide knows of an item where the document is concerned: its id and its target. */
+export type Placeable = Pick<Item, 'id' | 'target'>;
 
 export interface Anchored {
   range: Range | null;
@@ -71,7 +75,12 @@ export interface Surface {
 export function frameSurface(frame: HTMLIFrameElement): Surface {
   const doc = frame.contentDocument;
   if (!doc) throw new Error('The document frame is not same-origin; highlights are unavailable.');
-  const win = frame.contentWindow as Win;
+  return windowSurface(frame.contentWindow as Win);
+}
+
+/** A window's own document (the in-page agent's surface: the page it runs in). */
+export function windowSurface(win: Win): Surface {
+  const doc = win.document;
   return {
     root: doc,
     body: doc.body ?? doc.documentElement,
@@ -171,7 +180,7 @@ export class DocFrame {
     return el ? { el, ...sectionSpan(this.index, el) } : null;
   }
 
-  anchor(item: Pick<Item, 'id' | 'target'>): Anchored {
+  anchor(item: Placeable): Anchored {
     const cached = this.anchored.get(item.id);
     if (cached) return cached;
     const a = this.resolve(item.target);
@@ -205,11 +214,15 @@ export class DocFrame {
     return { range: null, how: 'missing' };
   }
 
-  /** Paint highlights: every item passage, done ones in another colour, the current one strongest. */
-  paint(items: Item[], { current, done, extras }: { current?: string; done: Set<string>; extras: Target[] }) {
+  /**
+   * Paint highlights: every item passage, done ones in another colour, the current one strongest,
+   * and the comments shown on this page. Returns the comments whose passage was not found (the
+   * page changed since): the guide lists them as "couldn't place", never drops them silently.
+   */
+  paint(items: Placeable[], { current, done, extras }: { current?: string; done: Set<string>; extras: Array<{ id: string; target: Target }> }): { unplaced: string[] } {
     const reg = (this.win as unknown as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights;
     const Highlight = (this.win as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
-    const ranges = (pred: (i: Item) => boolean) =>
+    const ranges = (pred: (i: Placeable) => boolean) =>
       items.filter(pred).map((i) => this.anchor(i)).filter((a) => a.range && a.how !== 'section' && a.how !== 'missing').map((a) => a.range!);
     const cur = items.find((i) => i.id === current);
     const curA = cur ? this.anchor(cur) : null;
@@ -219,21 +232,26 @@ export class DocFrame {
       this.outlined = this.byId(cur.target.section);
       this.outlined?.classList.add('aq-section-current');
     }
+    const placed = extras.map((x) => ({ id: x.id, a: x.target.quote || x.target.section ? this.resolve(x.target) : null }));
+    // A comment on a passage the page no longer has; one made in the page's own terms (a selector
+    // only) is the page's hooks' to place, not this DOM's.
+    const unplaced = placed.filter(({ a }) => a && (!a.range || a.how === 'missing')).map(({ id }) => id);
     if (reg && Highlight) {
       const hl = this.hl;
       reg.set(hl.all, new Highlight(...ranges((i) => i.id !== current && !done.has(i.id))));
       reg.set(hl.done, new Highlight(...ranges((i) => i.id !== current && done.has(i.id))));
-      reg.set(hl.extra, new Highlight(...extras.map((t) => this.resolve(t).range).filter((r): r is Range => !!r)));
+      reg.set(hl.extra, new Highlight(...placed.map(({ a }) => (a?.how !== 'missing' ? a?.range : null)).filter((r): r is Range => !!r)));
       reg.set(hl.current, new Highlight(...(curA?.range && curA.how !== 'section' ? [curA.range] : [])));
     } else if (curA?.range && curA.how !== 'section' && this.surface.root === this.doc) {
       const sel = this.win.getSelection();
       sel?.removeAllRanges();
       sel?.addRange(curA.range);
     }
+    return { unplaced };
   }
 
   /** Bring an item's passage into view, opening any `<details>` around it. */
-  reveal(item: Item) {
+  reveal(item: Placeable) {
     const a = this.anchor(item);
     const node = a.range?.startContainer ?? (item.target?.section ? this.byId(item.target.section) : null);
     const el = node && (node.nodeType === 1 ? (node as Element) : node.parentElement);
@@ -256,7 +274,7 @@ export class DocFrame {
   }
 
   /** The item whose passage contains a point the reader clicked (or the clicked node), if any. */
-  itemAt(items: Item[], x: number, y: number, target?: Node | null): string | undefined {
+  itemAt(items: Placeable[], x: number, y: number, target?: Node | null): string | undefined {
     const caret = this.surface.caretAt(x, y);
     const passages = items.map((it) => ({ id: it.id, a: this.anchor(it) })).filter(({ a }) => a.range && a.how !== 'section');
     if (caret && this.surface.body.contains(caret.node)) {
@@ -296,6 +314,14 @@ export class DocFrame {
     return { target: { quote, ...(section ? { section } : {}) }, text };
   }
 }
+
+/** An anchoring result as it can be sent and kept: everything but the live Range. */
+export const placementOf = ({ how, passage, passageHash, sectionLabel }: Anchored): Placement => ({
+  how,
+  ...(passage !== undefined ? { passage } : {}),
+  ...(passageHash !== undefined ? { passageHash } : {}),
+  ...(sectionLabel !== undefined ? { sectionLabel } : {}),
+});
 
 /** A text-fragment link to a passage in the original page, for when the frame cannot show it. */
 export function textFragmentUrl(href: string, quote?: Quote): string {

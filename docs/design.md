@@ -162,3 +162,44 @@ The tracker measured depth only on scroll events, so a page reached by an in-app
 - **Export.** The Markdown export adds a *Discussion* section: each thread, its replies indented under it, and who resolved it.
 
 In public mode identity stays self-declared inside a group, as before: a member could send events under another member's reader key. The group token keeps strangers out; it does not authenticate members to each other. Behind a gateway, a member's reader key in the group is their signed-in identity.
+
+## v0.5: the remote surface, and never losing a comment
+
+*2026-12-08.* A page whose DOM the viewer cannot read (another origin, or a page served in a sandbox without `allow-same-origin`, as a share page is) could only be annotated through the proxy, which drops its scripts: an interactive page showed only its static part. Issue #41.
+
+### The surface seam
+
+The guide's document side is an operations interface, `DocSurface` (`viewer/surface.ts`): `anchor(item)` (a `Placement`: how and where a passage was found, no live `Range`), `paint(state)` (this document's items, which is current and done, and the comments shown on it, by id and target), `reveal(item)`, `unplaced()`, and events back: a selection, a pick (an item's passage or a comment's highlight was clicked), a page (address, title, language), placements changed, activity. Two implementations:
+
+- **local**: a `DocFrame` the viewer can reach (a same-origin frame, a shadow root), with its click and selection listeners and, for a live page, the re-read after it re-renders. A page that never goes quiet (a clock, an animation) is re-read at least once a second while it changes.
+- **remote**: each operation is a message to an **agent** inside the page; the agent is the same local implementation running there, plus a message adapter (`viewer/agent.ts`, built as one classic script, `dist/agent.js`, about 18 KB).
+
+The viewer chooses per document: a frame it can read is local; else, if the page's agent connects within 2.5 s, remote; else the document's `agent.fallback` (for a content link, the proxy's copy); else it is shown detached, as before. A `url` document with `agent` is framed **isolated** (`allow-scripts allow-forms allow-popups`, no `allow-same-origin`): its scripts run in an opaque origin, never the viewer's, so even a page that redirects to the viewer's own origin cannot reach the viewer's storage. A content link asks for this with `agent=1` (`link --agent`, `content_link(..., agent=True)`); the request id is unchanged, so readers of one page share one request either way.
+
+Everything durable stays in the viewer (drafts, outbox, event log, identity): the page holds nothing a reader could lose.
+
+### The protocol (version 1)
+
+```
+agent  → parent   hello {protocol, capabilities}   on start, and in answer to probe; to any origin (it carries nothing)
+viewer → frame    probe                            until an agent answers or the wait ends
+viewer → frame    connect {protocol}               the agent fixes the viewer's origin: from then on it hears and posts to that origin only
+agent  → viewer   ready {page, capabilities}       now the page is remote; the viewer paints
+viewer → frame    paint {state}, reveal {item}
+agent  → viewer   placement {anchors, unplaced}, selection {target, text}|null, pick {item|extra}, page {url, title, lang}, activity {depth}
+```
+
+Every message is `{annoquest: 1, type, …}`; another version is ignored, so the viewer falls back. A page that navigates (a followed link, a reload) gets a fresh agent, which says hello again; the viewer connects it and paints again.
+
+**Trust.** The viewer takes messages only from its document frame's window (`event.source`) and, unless the page is opaque, only from the document's origin; the agent takes them only from `window.parent`, and only from the origin that connected first, or from those named in `data-viewer` on its script tag. Both sides check every message's shape and sizes (`readFromAgent`, `readToAgent`) and treat it as untrusted input. The viewer sends the page only what it shows: passage targets and opaque ids, never a comment's text, a name, the device key or a token. Since an opaque page cannot be named as a target, the viewer posts to it with `*`: a page the frame navigated to could receive the targets of the passages painted on it. That is what the page already shows, which is why nothing else is ever sent.
+
+### Hooks, for pages whose text is not in the DOM
+
+A page sets `window.annotationHooks = { describe(), paint(state), reveal(target, id) }` and signals with DOM events (`annoquest:selectionchange`, `annoquest:pick`). `describe` returns the reader's selection as a target with a W3C `FragmentSelector` or `SvgSelector` (`Target.selector`, new and optional: the viewer stores it, only the page interprets it); `paint` draws the highlights and says which comments it placed. DOM text keeps working beside the hooks: both paint, and either may place a comment.
+
+### Never losing a comment
+
+- **Couldn't place.** Painting reports the comments whose passage the page no longer has; the panel lists them, with their quote, above the comments. They stay editable and are never dropped.
+- **Download my comments**, Markdown (`readerMarkdown`) or JSON, in the panel whenever the reader has written anything.
+- **The resume link.** The server reads a reader's own events back by their device id, so that id is a bearer secret. "Copy my private link" puts it in the URL fragment (`#aqk=`, never sent to a server); opening the link adopts it for that one request on the new browser, takes it out of the address bar, and sends anything this browser had written on that request under its old key as the resumed reader's. It is offered only where the server keeps the comments by device (an http sink, nobody signed in) and says plainly that whoever holds it can read and change the comments.
+

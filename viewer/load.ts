@@ -49,7 +49,8 @@ export async function loadRequest(loc: Location = location, doc: Document = docu
   if (content) {
     const token = params.get('t');
     if (!token) throw new Error(messages().missingKey);
-    return { request: await contentRequest({ url: content, token, api: apiBase(doc), viewer: loc.href }), origin: 'content', reader, group };
+    const agent = params.get('agent') === '1';
+    return { request: await contentRequest({ url: content, token, api: apiBase(doc), viewer: loc.href, agent }), origin: 'content', reader, group };
   }
   throw new Error(messages().noRequest);
 }

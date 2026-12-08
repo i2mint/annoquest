@@ -55,6 +55,8 @@ DOC_CSP = "sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox
 _HERE = Path(__file__).resolve().parent
 #: Where the built viewer is looked for: the deployed ref first, then a local build.
 VIEWER_CANDIDATES = (_HERE.parent / "frontend" / "dist" / "index.html", _HERE.parent / "dist" / "viewer.html")
+#: Where the built in-page agent is looked for (served at ``/agent.js``), beside the viewer's candidates.
+AGENT_CANDIDATES = (_HERE.parent / "frontend" / "dist" / "agent.js", _HERE.parent / "dist" / "agent.js")
 
 
 def default_data_dir() -> Path:
@@ -81,6 +83,7 @@ def mk_app(
     data_dir: str | os.PathLike | None = None,
     owners: list[str] | None = None,
     viewer: str | os.PathLike | None = None,
+    agent: str | os.PathLike | None = None,
     dev_user: str | None = None,
     docs_dir: str | os.PathLike | None = None,
     public: bool | None = None,
@@ -97,6 +100,8 @@ def mk_app(
         else ``~/.local/share/annoquest/server``).
     :param owners: identities that may read every request's answers (default: ``$ANNOQUEST_OWNERS``, comma-separated).
     :param viewer: the built viewer HTML (default: ``frontend/dist/index.html`` beside the package, then ``dist/viewer.html``).
+    :param agent: the built in-page agent, served at ``/agent.js`` (default: ``frontend/dist/agent.js`` beside
+        the package, then ``dist/agent.js``). A page that includes it can be annotated live from the viewer.
     :param dev_user: a fixed identity for local testing; never set behind a gateway.
     :param docs_dir: a folder served read-only at ``/doc/``, so its documents are same-origin
         with the viewer (default: ``$ANNOQUEST_DOCS_DIR``; none serves nothing there).
@@ -380,6 +385,14 @@ def mk_app(
     async def api_404(req: Request):
         return _err(404, f"{req.url.path} is not in the API.")
 
+    agent_path = Path(agent) if agent else next((p for p in AGENT_CANDIDATES if p.is_file()), None)
+
+    async def agent_script(req: Request):
+        # Loaded by pages on other origins (a classic script, no credentials): any origin may fetch it.
+        if agent_path and agent_path.is_file():
+            return FileResponse(agent_path, media_type="text/javascript", headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff"})
+        return _err(404, "The agent is not built. Run `pnpm build`.")
+
     async def page(req: Request):
         if viewer_path and viewer_path.is_file():
             return FileResponse(viewer_path, media_type="text/html", headers={"Cache-Control": "no-cache"})
@@ -400,6 +413,7 @@ def mk_app(
 
     routes = [
         Route("/", page),
+        Route("/agent.js", agent_script),
         Route("/doc/{path:path}", doc),
         Route(f"{api}/whoami", whoami),
         Route(f"{api}/proxy", proxy),

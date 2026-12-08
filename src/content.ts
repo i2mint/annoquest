@@ -10,7 +10,10 @@
  *
  * A page on the viewer's own origin is framed directly, with its scripts (it runs
  * on this origin anyway); any other page goes through the server's proxy, which
- * serves it without scripts and rewrites its links back through itself.
+ * serves it without scripts and rewrites its links back through itself. With
+ * `agent=1`, a page on another origin that carries the annoquest agent is framed
+ * itself, isolated, scripts running, and annotated through its agent; the proxy's
+ * copy is the fallback when no agent answers.
  */
 import { toBase64Url } from './link';
 import { Request } from './spec';
@@ -29,8 +32,8 @@ export async function contentRequestId(url: string, token: string): Promise<stri
  * The link to send for a page: the viewer with the page, its site's token, and optionally a reader
  * and the viewer's language (`lang`, e.g. `fr`), as the server's `content_link`.
  */
-export function contentLink(viewer: string, url: string, token: string, { reader, lang }: { reader?: string; lang?: string } = {}): string {
-  const q = new URLSearchParams({ content: url, t: token, ...(reader ? { reader } : {}), ...(lang ? { lang } : {}) });
+export function contentLink(viewer: string, url: string, token: string, { reader, lang, agent }: { reader?: string; lang?: string; agent?: boolean } = {}): string {
+  const q = new URLSearchParams({ content: url, t: token, ...(reader ? { reader } : {}), ...(lang ? { lang } : {}), ...(agent ? { agent: '1' } : {}) });
   return `${viewer}${viewer.includes('?') ? '&' : '?'}${q}`;
 }
 
@@ -68,10 +71,12 @@ export interface ContentOptions {
   viewer: string;
   title?: string;
   intro?: string;
+  /** The page carries the annoquest agent: frame it (isolated, scripts on), the proxy's copy as fallback. */
+  agent?: boolean;
 }
 
 /** The request a content link stands for. */
-export async function contentRequest({ url, token, api, viewer, title, intro = CONTENT_INTRO }: ContentOptions): Promise<Request> {
+export async function contentRequest({ url, token, api, viewer, title, intro = CONTENT_INTRO, agent = false }: ContentOptions): Promise<Request> {
   const page = new URL(url, viewer);
   const href = page.href;
   const sameOrigin = page.origin === new URL(viewer).origin;
@@ -79,7 +84,18 @@ export async function contentRequest({ url, token, api, viewer, title, intro = C
     id: await contentRequestId(href, token),
     title: title ?? `${page.hostname}${page.pathname === '/' ? '' : page.pathname}`,
     intro,
-    documents: [{ id: 'page', title: page.hostname, href, source: sameOrigin ? { kind: 'url', url: href, scripts: true } : { kind: 'url', url: proxyUrl(api, href, token) } }],
+    documents: [
+      {
+        id: 'page',
+        title: page.hostname,
+        href,
+        source: sameOrigin
+          ? { kind: 'url', url: href, scripts: true }
+          : agent
+            ? { kind: 'url', url: href, agent: { fallback: proxyUrl(api, href, token) } }
+            : { kind: 'url', url: proxyUrl(api, href, token) },
+      },
+    ],
     items: [],
     allowExtra: true,
     track: true,

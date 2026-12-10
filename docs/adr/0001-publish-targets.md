@@ -1,6 +1,6 @@
 # ADR 0001: publish targets, with a GitHub Discussion as the first one
 
-*2026-12-10 · status: accepted (revised after an adversarial review) · issue: i2mint/annoquest#45*
+*2026-12-10 · status: accepted (revised after an adversarial review) · issue: [i2mint/annoquest#45](https://github.com/i2mint/annoquest/issues/45)*
 
 ## Context
 
@@ -118,7 +118,7 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - In every case the reader's answers are already in annoquest's store and on their device, so a GitHub failure can delay the copy but never lose what was written.
 - **Privacy**:
   - The repository is the operator's choice, made once per target and bound per request by the owner.
-  - When a request is bound, the viewer's "More information" panel (i2mint/annoquest#44) and the Submit button say so: "When you submit, your replies are copied to a GitHub discussion (owner/repo) under the name you gave. Text posted there may stay in GitHub's history and notification emails."
+  - When a request is bound, the viewer's "More information" panel ([i2mint/annoquest#44](https://github.com/i2mint/annoquest/issues/44)) and the Submit button say so: "When you submit, your replies are copied to a GitHub discussion (owner/repo) under the name you gave. Text posted there may stay in GitHub's history and notification emails."
 - **The first build step is a live check as the App**, run by `publish-setup --check` on the bound repository. It creates a Discussion, adds a comment, updates it, reads the body back with its marker, then deletes both. Two of the design's assumptions are not documented by GitHub: that an installation token can update its own discussion comments, and that discussion comment bodies keep HTML comments. Publishing stays off for a target until that check has passed, and its recorded exchange is what the in-memory fake is kept honest against.
 
 ### Case 2: free highlights

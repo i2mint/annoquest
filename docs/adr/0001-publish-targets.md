@@ -84,7 +84,8 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - The command refuses a public repository unless the target is configured with `allow_public=True`. Even then, the Discussion never carries a link that holds the request id or a group token. The request id is a bearer secret in public mode, and anyone holding it could answer and publish.
   - It reconciles per revision, keyed by item id and `itemHash`. It creates the Discussion once, adds a top-level comment for each new item, edits a changed note (the bot wrote it), and marks a removed item "*(removed from the request)*".
   - The Discussion and each comment are journalled as an intent before the call and as a node id after it.
-  - To recover from a crash or an ambiguous answer (a timeout or a 5xx after GitHub may have written), the target lists the container rather than searching, because search lags. For a lost Discussion it lists `repository.discussions(categoryId, orderBy: CREATED_AT DESC)`; for a lost comment it lists the Discussion's comments. It matches the bot's own markers. If nothing matches, it waits and lists once more before writing again. A dedupe pass deletes the bot's own duplicates of a marker and keeps the oldest.
+  - To recover from a crash or an ambiguous answer (a timeout or a 5xx after GitHub may have written), the target lists the container rather than searching, because search lags. For a lost Discussion it lists `repository.discussions(categoryId, orderBy: CREATED_AT DESC)`; for a lost comment it lists the Discussion's comments. It matches the bot's own markers, and it looks before every create, so a lost journal never duplicates. After an ambiguous create it waits and lists twice before giving up. A dedupe pass deletes the bot's own duplicates of a marker, keeping the journal's node (else the oldest), and never deletes a duplicate that already has replies.
+  - The Discussion's body is fixed text and is never edited; its title carries the request's title. A new title in a later revision changes nothing on GitHub.
 - **Submit** (a button in the viewer, shown when the request is bound):
   - The viewer flushes its outbox first, then sends its folded answers, as the reader sees them, together with the id of the last event it sent. The server answers 409 ("still sending") until it has stored that event. It then writes the submission write-once: this is what the reader chose to send, and nothing is re-derived in Python, so the TypeScript fold stays the only fold.
   - A reader can submit only for their own key: their device id or their sign-in, as for events.
@@ -94,11 +95,11 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - The viewer shows the state: submitted, publishing, on GitHub, or not on GitHub yet, with the reason.
 - **Rendering** never trusts the reader's text:
   - The name is escaped plain text on a fixed template line: one line, at most 60 characters. Below it goes the answer, from a fixed renderer.
-  - `<!--` and `-->` are neutralised. `@` mentions and `owner/repo#N` references are defused with a zero-width joiner so they notify no one. Remote images are not rendered as images.
-  - Answers longer than a server cap (well under GitHub's 65,536-character body limit) are refused at submit, not cut off later.
+  - `<!--` and `-->` are neutralised. `@` mentions, `owner/repo#N` and `GH-N` references and `github.com` links are defused with a word joiner so they notify and cross-reference no one. Control, format and bidi characters are stripped. Remote images are not rendered as images.
+  - A reply whose rendered body (after escaping) is longer than a server cap (60,000 characters, under GitHub's 65,536) is refused before anything is written, never cut off.
   - The name posted is the display name the reader typed, or a listed reader's name. Never an email address, and never an identity header's value.
-- **Markers**: `<!-- annoquest {"r":"<HMAC of the request id>","i":"A1"} -->`, and on a reply also `"k":"<HMAC of the reader key>"`.
-  - They use an HMAC under the server's secret (`content.load_secret`), so they cannot be brute-forced back to an id or linked across servers.
+- **Markers**: `<!-- annoquest {"r":"<HMAC of the request id>","i":"A1"} -->`, and on a reply also `"k":"<HMAC of the request id and the reader key>"`, so a reader's tag differs between requests.
+  - They use an HMAC under the server's secret (`content.load_secret`), domain-separated from its other uses, so they cannot be brute-forced back to an id or linked across servers.
   - They map a comment back to its note and reader, both for a later sync and for agents reading through `gh`.
   - A marker counts only on the template's own line, and only on comments the App's bot wrote, so a forged marker in someone's text means nothing.
 - **Edits after a submit** stay in annoquest, saved as you type, and the button reads "N changes not submitted".
@@ -114,7 +115,7 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
 - **Failure**:
   - Only network errors, 5xx and rate-limit errors are retried, with backoff and a cap. Pending jobs resume when a worker restarts.
   - A validation error, NOT_FOUND, FORBIDDEN, a locked Discussion or an oversized body fails that one write. The failure is recorded with its reason, and the job carries on with the rest.
-  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only `publish-setup` creates anything again.
+  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only the owner's `publish-setup --recreate` makes a new one (readers' replies return when they submit again).
   - In every case the reader's answers are already in annoquest's store and on their device, so a GitHub failure can delay the copy but never lose what was written.
 - **Privacy**:
   - The repository is the operator's choice, made once per target and bound per request by the owner.

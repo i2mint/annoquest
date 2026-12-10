@@ -3,6 +3,7 @@
     python -m annoquest_server link <url> [--reader ID] [--lang fr] [--group NAME] [--agent] [--viewer URL]   a content link for any page
     python -m annoquest_server put-request <request.json>                register a request (write-once)
     python -m annoquest_server events <request id>                       its event batches, as JSON (for `annoquest export`)
+    python -m annoquest_server publish-setup <request id> --target NAME [--check] [--recreate]   bind a request to a publish target and set up its Discussion
 
 The data directory is ``$ANNOQUEST_SERVER_DATA_DIR`` (else ``~/.local/share/annoquest/server``),
 the same one the app uses; ``--data-dir`` overrides it. Output is JSON, errors exit non-zero.
@@ -40,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("file")
     ev = sub.add_parser("events", help="a request's event batches")
     ev.add_argument("request_id")
+    ps = sub.add_parser("publish-setup", help="bind a request to a publish target (targets.json) and set up its Discussion (docs/adr/0001-publish-targets.md)")
+    ps.add_argument("request_id")
+    ps.add_argument("--target", required=True, help="a target named in the data directory's targets.json")
+    ps.add_argument("--check", action="store_true", help="first run the target's live check (creates and deletes a test Discussion)")
+    ps.add_argument("--recreate", action="store_true", help="make the Discussion again if it was deleted on GitHub")
     a = p.parse_args(argv)
     root = Path(a.data_dir) if a.data_dir else default_data_dir()
 
@@ -73,6 +79,37 @@ def main(argv: list[str] | None = None) -> int:
         if not valid_id(a.request_id):
             p.error("not a request id")
         _out({"request": a.request_id, "batches": Store(root).events(a.request_id)})
+        return 0
+    if a.cmd == "publish-setup":
+        from .publish import (
+            GitHubError,
+            NotReady,
+            load_targets,
+            record_check,
+            setup_request,
+        )
+
+        if not valid_id(a.request_id):
+            p.error("not a request id")
+        revs = Store(root).revisions(a.request_id)
+        if not revs:
+            p.error(f"no request {a.request_id} on this server (put-request it first)")
+        targets = load_targets(root, secret=load_secret(root))
+        if a.target not in targets:
+            p.error(f"no target {a.target!r} in {root / 'targets.json'} (known: {', '.join(targets) or 'none'})")
+        try:
+            target = targets[a.target]()
+            out = {}
+            if a.check:
+                out["check"] = target.check()
+                record_check(root, a.target, out["check"])
+                if not out["check"]["passed"]:
+                    _out(out)  # what failed, and nothing set up
+                    return 1
+            out["setup"] = setup_request(root, revs[-1]["request"], a.target, target, recreate=a.recreate)
+        except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
+            p.error(str(e))
+        _out(out)
         return 0
     return 2
 

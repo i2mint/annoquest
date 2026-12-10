@@ -58,13 +58,23 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   const t = useT();
   const items = useMemo(() => queue(request, reader.id), [request, reader.id]);
   const preview = useViewer((s) => s.preview);
-  // Submit exists only when the sender bound this request to a publish target (ADR 0001): ask once.
+  // Submit exists only when the sender bound this request to a publish target (ADR 0001): ask, and
+  // ask again (less and less often) while the server cannot be reached, so a network blip does not hide it.
   useEffect(() => {
     if (!sink || preview || !request.items.length) return;
     let live = true;
-    void sink.publishState().then((p) => live && setPublish(p ?? null));
+    let wait = 5000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = async () => {
+      const p = await sink.publishState();
+      if (!live) return;
+      if (p !== undefined) setPublish(p);
+      else timer = setTimeout(ask, (wait = Math.min(120000, wait * 2)));
+    };
+    void ask();
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [sink, preview, request.id]);
   /** No items: a freeform request (the reader highlights and comments on anything). */
@@ -887,7 +897,7 @@ function Done({ request, items, sink }: { request: Request; items: Item[]; sink:
         <>
           {/* With Submit, "sent" means saved: copying is the reader's own step. */}
           <p>{s.kind === 'sent' ? (publish ? t.aboutSaved : t.answersSent) : t.answersWillSend}</p>
-          <SubmitPanel sink={sink} />
+          <SubmitPanel sink={sink} itemIds={items.map((i) => i.id)} />
         </>
       ) : (
         <>

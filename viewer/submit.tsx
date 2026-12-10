@@ -18,9 +18,11 @@ type Sent = Record<string, Pick<Answer, 'value' | 'comment'>>;
 const norm = (a: Pick<Answer, 'value' | 'comment'> | undefined) => JSON.stringify([a?.value ?? null, (a?.comment ?? '').trim()]);
 const empty = (a: Pick<Answer, 'value' | 'comment'> | undefined) => norm(a) === norm(undefined);
 
-/** How many items' answers differ from what was last submitted (an answer given, changed or withdrawn). */
-export function changesSince(current: Record<string, Answer> | undefined, sent: Sent | undefined): number {
-  const ids = new Set([...Object.keys(current ?? {}), ...Object.keys(sent ?? {})]);
+/** How many items' answers differ from what was last submitted (an answer given, changed or withdrawn).
+ * With `itemIds`, only those items count: the server drops answers to items no longer in the request. */
+export function changesSince(current: Record<string, Answer> | undefined, sent: Sent | undefined, itemIds?: Iterable<string>): number {
+  const only = itemIds ? new Set(itemIds) : null;
+  const ids = new Set([...Object.keys(current ?? {}), ...Object.keys(sent ?? {})].filter((id) => !only || only.has(id)));
   let n = 0;
   for (const id of ids) {
     const a = current?.[id];
@@ -30,6 +32,16 @@ export function changesSince(current: Record<string, Answer> | undefined, sent: 
   }
   return n;
 }
+
+/** Whether the name the reader gives now differs from the one last submitted (compared as the server keeps it:
+ * one line, spaces collapsed; an email is never kept, so it never counts as a change). */
+export function nameChanged(current: string | undefined, sent: string | undefined): boolean {
+  const now = (current ?? '').replace(/\s+/g, ' ').trim();
+  return !!now && !now.includes('@') && now !== (sent ?? '').trim();
+}
+
+/** Whether the last copy left something to redo (failed, or done with problems): Submit asks for it again. */
+export const unfinished = (p: PublishState) => p.state === 'failed' || (p.state === 'done' && Object.keys(p.problems ?? {}).length > 0);
 
 /** The state line, in the reader's language; `details` lists the answers not copied, with why. */
 export function stateLine(p: PublishState, t: Messages): { text: string; tone: 'ok' | 'warn' | 'error' | 'info'; details: string[] } {
@@ -48,10 +60,10 @@ export function stateLine(p: PublishState, t: Messages): { text: string; tone: '
       return { text: t.pubRetrying, tone: 'warn', details: [] };
     case 'done':
       return problems.length
-        ? { text: t.pubDoneExcept(problems.length), tone: 'warn', details: problems.map(([id, why]) => `${id}: ${why}`) }
+        ? { text: t.pubDoneExcept(problems.length), tone: 'warn', details: problems.map(([id, why]) => `${id}: ${t.pubWhy(why)}`) }
         : { text: t.pubDone, tone: 'ok', details: [] };
     case 'failed':
-      return { text: t.pubFailed(p.why ?? ''), tone: 'error', details: [] };
+      return { text: t.pubFailed(t.pubWhy(p.why ?? '')), tone: 'error', details: [] };
   }
 }
 
@@ -59,7 +71,7 @@ export function stateLine(p: PublishState, t: Messages): { text: string; tone: '
 const MOVING = new Set<PublishState['state']>(['queued', 'publishing', 'retrying', 'waiting-approval', 'paused']);
 
 /** The Submit control and the state line, shown when the request is bound (`publish` in the viewer's state). */
-export function SubmitPanel({ sink }: { sink: HttpSink | null }) {
+export function SubmitPanel({ sink, itemIds }: { sink: HttpSink | null; itemIds?: string[] }) {
   const t = useT();
   const publish = useViewer((s) => s.publish);
   const responses = useViewer((s) => s.responses);
@@ -87,8 +99,10 @@ export function SubmitPanel({ sink }: { sink: HttpSink | null }) {
   }, [sink, publish?.state]);
 
   if (!sink || !publish) return null;
-  const changes = publish.submitted ? changesSince(responses?.answers, publish.submitted.answers) : null;
-  const nothingNew = publish.submitted !== undefined && changes === 0;
+  const renamed = !!publish.submitted && nameChanged(responses?.reader.name, publish.submitted.name);
+  const changes = publish.submitted ? changesSince(responses?.answers, publish.submitted.answers, itemIds) + (renamed ? 1 : 0) : null;
+  // Nothing new to send, and nothing to redo: the button rests (after a failure it asks for the copy again).
+  const nothingNew = publish.submitted !== undefined && changes === 0 && !unfinished(publish);
   const line = stateLine(publish, t);
   const submit = async () => {
     setBusy(true);

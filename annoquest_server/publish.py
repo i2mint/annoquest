@@ -94,6 +94,10 @@ class GitHubError(Exception):
         self.kind, self.wait, self.ambiguous = kind, wait, ambiguous
 
 
+#: The kinds of `GitHubError` that stop a publish to be resumed later, rather than fail an item.
+RESUMABLE = ("retry", "rate", "auth")
+
+
 class NotReady(Exception):
     """The request is not bound, not set up, or its target has not passed its check."""
 
@@ -201,7 +205,11 @@ class AppToken:
             return self._token
         if self._installation is None:
             self._installation = int(self._rest("GET", f"/repos/{self._repo}/installation", self._bearer())["id"])
-        got = self._rest("POST", f"/app/installations/{self._installation}/access_tokens", self._bearer())
+        try:
+            got = self._rest("POST", f"/app/installations/{self._installation}/access_tokens", self._bearer())
+        except GitHubError:
+            self._installation = None  # reinstalled (a transfer makes a new installation): look it up again next time
+            raise
         self._token, self._until = got["token"], time.time() + 3300
         return self._token
 
@@ -503,6 +511,18 @@ class Target(Protocol):
 
 
 _PACE_KEY: ContextVar[str | None] = ContextVar("annoquest_pace_key", default=None)
+_HALT: ContextVar[Callable[[], bool] | None] = ContextVar("annoquest_halt", default=None)
+"""Asked before every write of a publish: true stops the run there (the owner's stop switch), to resume later."""
+
+
+@contextmanager
+def halting(should_stop: Callable[[], bool]) -> Iterator[None]:
+    """Within this block, a write first asks `should_stop()`; true raises a `retry` GitHubError (resumable)."""
+    token = _HALT.set(should_stop)
+    try:
+        yield
+    finally:
+        _HALT.reset(token)
 """The request a write is paced for: per call context, so one target may serve several threads."""
 
 _NODE = "id body viewerDidAuthor isMinimized"
@@ -572,8 +592,13 @@ class GitHubDiscussionTarget:
         """One call, retried while retrying can help; a write waits its turn in the pacer."""
         refreshed = False
         for attempt in range(self.attempts):
+            halt = _HALT.get()
+            if write and halt and halt():
+                raise GitHubError("retry", "stopped by the owner: resumed when publishing is switched on again")
             if write and self.pacer:
                 self.pacer.acquire(_PACE_KEY.get(), max_wait=self.max_wait)
+            if write and halt and halt():  # the pacer may have waited: ask again just before writing
+                raise GitHubError("retry", "stopped by the owner: resumed when publishing is switched on again")
             try:
                 return self.graphql(self.token(), query, variables)
             except GitHubError as e:
@@ -623,8 +648,10 @@ class GitHubDiscussionTarget:
                 return out
             after = d["pageInfo"]["endCursor"]
 
-    def _live_discussion(self, journal: Journal, state: dict) -> str:
-        """The journal's Discussion, checked on GitHub; one deleted there is journalled as gone."""
+    def _live_discussion(self, journal: Journal, state: dict, *, record: bool = True) -> str:
+        """The journal's Discussion, checked on GitHub; one deleted there is journalled as gone (only by
+        the setup's writer, `record`: a reader's journal never writes the Discussion's key, which
+        would outlive the owner's `--recreate`)."""
         s = state.get("discussion") or {}
         if s.get("op") == "gone":
             raise NotReady("the Discussion was deleted on GitHub: run publish-setup with --recreate to make a new one")
@@ -632,7 +659,8 @@ class GitHubDiscussionTarget:
             raise NotReady("not set up: run publish-setup first")
         n = self._call(Q_DISCUSSION, {"id": s["node"]}).get("node")
         if n is None:
-            journal.append({"op": "gone", "key": "discussion", "node": s["node"], "why": "deleted on GitHub"}, state)
+            if record:
+                journal.append({"op": "gone", "key": "discussion", "node": s["node"], "why": "deleted on GitHub"}, state)
             raise NotReady("the Discussion was deleted on GitHub: run publish-setup with --recreate to make a new one")
         if "id" not in n:
             raise GitHubError("fail", f"{s['node']} is not a discussion")
@@ -928,7 +956,7 @@ class GitHubDiscussionTarget:
             return s.get("node") if s.get("op") not in ("gone", "deleted") else None
 
         _PACE_KEY.set(job.request["id"])
-        discussion = self._live_discussion(journal, state)
+        discussion = self._live_discussion(journal, state, record=False)
         rtag = tag(self.secret, "request", job.request["id"])
         ktag = tag(self.secret, "reader", job.request["id"], job.reader)
         # Reply keys name their Discussion: after `--recreate`, a reader's replies in the deleted one are not theirs to keep.
@@ -982,6 +1010,8 @@ class GitHubDiscussionTarget:
                     report=report,
                 )
             except GitHubError as e:
+                if e.kind in RESUMABLE:
+                    raise  # GitHub is unavailable or the owner stopped: the whole run resumes later (the journal holds the intent)
                 failed(item_id, str(e))
         # Withdrawn: a reply of this reader for an answer they no longer give is deleted (an edit would keep its history).
         for key, s in list(state.items()):
@@ -992,6 +1022,8 @@ class GitHubDiscussionTarget:
             try:
                 self._call(M_DELETE_COMMENT, {"id": s["node"]}, write=True)
             except GitHubError as e:
+                if e.kind in RESUMABLE:
+                    raise  # resumed later: the journal's intent makes the retry safe
                 try:
                     gone = e.kind == "fail" and self._comment(s["node"]) is None  # already gone: the withdrawal holds
                 except GitHubError:
@@ -1002,6 +1034,11 @@ class GitHubDiscussionTarget:
                     continue
             journal.append({"op": "deleted", "key": key, "node": s["node"]}, state)
             report["deleted"].append(item_id)
+        # By item, for the reader: what was not copied, and why (the keys above are the journal's).
+        report["problems"] = {
+            **{k.split(" ")[0][len(prefix) :]: "changed or deleted on GitHub, so left as it is" for k in report["flagged"] if k.startswith(prefix)},
+            **report["errors"],
+        }
         return report
 
 
@@ -1099,7 +1136,16 @@ def setup_request(root: Path, request: dict, target_name: str, target: Target, *
         bound = binding(root, request["id"])
         if bound not in (None, target_name):
             raise NotReady(f"request {request['id']} is bound to target {bound!r}, not {target_name!r}")
-        report = target.setup(request, journal=journal_for(root, request["id"], target_name, target.place()), recreate=recreate)
+        place = target.place()
+        report = target.setup(request, journal=journal_for(root, request["id"], target_name, place), recreate=recreate)
         if bound is None:
             _write_once(d / "binding.json", {"target": target_name, "at": _now()})
+        if current_place(root, request["id"]) != place:
+            Journal(d / "places").append({"key": "place", "op": "done", "target": target_name, "place": place})
         return report
+
+
+def current_place(root: Path, request_id: str) -> str | None:
+    """Where the request's target last set it up (`Target.place`), as recorded by `setup_request`: read without GitHub."""
+    entries = Journal(publish_dir(root, request_id) / "places").entries()
+    return entries[-1]["place"] if entries else None

@@ -60,8 +60,9 @@ export interface PublishState {
   where?: string;
   kind?: string;
   state: 'none' | 'waiting-approval' | 'paused' | 'queued' | 'publishing' | 'retrying' | 'done' | 'failed';
+  /** Why it failed or is retried: a reason code (`setup`, `refused`, `server`, `unavailable`), never the server's text. */
   why?: string;
-  /** Items not copied, with why (the copy is otherwise done). */
+  /** Items not copied, with a reason code (the copy is otherwise done). */
   problems?: Record<string, string>;
   submitted?: { n: number; at: string; name: string; answers: Record<string, Pick<Answer, 'value' | 'comment'>> };
 }
@@ -85,7 +86,8 @@ export interface HttpSink {
   push(events: EventInput[], opts?: { quiet?: boolean }): void;
   flush(opts?: { keepalive?: boolean }): Promise<void>;
   /** Submitting (a publish target the owner bound, ADR 0001): this reader's state; undefined when the request is not bound. */
-  publishState(): Promise<PublishState | undefined>;
+  /** The reader's Submit state; `null` when the request is not bound (404), `undefined` when the server could not be asked. */
+  publishState(): Promise<PublishState | null | undefined>;
   /** Send every waiting event, then submit these answers (what the reader sees) under `name`. */
   submit(answers: Record<string, Answer>, name: string | undefined): Promise<SubmitResult>;
   dispose(): void;
@@ -349,7 +351,16 @@ export function createHttpSink(
     },
     flush,
     async publishState() {
-      return (await getJson(`/requests/${encodeURIComponent(requestId)}/publish/mine?device=${encodeURIComponent(device)}`)) as PublishState | undefined;
+      try {
+        const res = await fetch(at(`/requests/${encodeURIComponent(requestId)}/publish/mine?device=${encodeURIComponent(device)}`), {
+          headers: { Accept: 'application/json' },
+          credentials: 'same-origin',
+        });
+        if (res.status === 404) return null;
+        return res.ok ? ((await res.json()) as PublishState) : undefined;
+      } catch {
+        return undefined;
+      }
     },
     async submit(answers, name) {
       await flush();

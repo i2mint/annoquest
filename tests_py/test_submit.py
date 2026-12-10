@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 from fake_github import FakeGitHub
 from starlette.testclient import TestClient
 
 from annoquest_server import mk_app, mk_owner_app
-from annoquest_server.publish import GitHubDiscussionTarget, Pacer, binding, read_marker, record_check, setup_request
+from annoquest_server.publish import (
+    GitHubDiscussionTarget,
+    Pacer,
+    binding,
+    read_marker,
+    record_check,
+    setup_request,
+)
 from annoquest_server.store import Store, reader_key
 from annoquest_server.submit import Publishing, _try_lease
 
@@ -68,7 +76,7 @@ def world(gh, tmp_path):
     setup_request(data, request(), "gh", target)
     targets = {"gh": lambda: target}
     reader = TestClient(mk_app(public=True, api_prefix="", data_dir=data, viewer=tmp_path / "none.html", targets=targets, publish_options=INLINE))
-    owner = TestClient(mk_owner_app(data_dir=data, api_prefix="", targets=targets, public=True, publish_options=INLINE))
+    owner = TestClient(mk_owner_app(data_dir=data, api_prefix="", targets=targets, publish_options=INLINE))
     return reader, owner, data
 
 
@@ -164,12 +172,15 @@ def test_hourly_limit(gh, world, tmp_path):
 
 def test_a_github_outage_loses_nothing_and_resumes(gh, world):
     reader, owner, data = world
-    approve(owner, data)
+    submit(reader, {"A1": ans("during the outage")})
     gh.down = True
-    got = submit(reader, {"A1": ans("during the outage")}).json()
-    assert got["state"] == "retrying" and "unavailable" in got["why"] and got["submitted"]["n"] == 1
+    approve(owner, data)
+    got = reader.get(f"/requests/{RID}/publish/mine?device={DEVICE}").json()
+    assert got["state"] == "retrying" and got["why"] == "unavailable" and got["submitted"]["n"] == 1  # a reason code, never GitHub's text
     gh.down = False
-    service = Publishing(data, {"gh": lambda: make_target(gh, data)}, public=True, spawn=lambda fn: fn())
+    service = Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: fn())
+    assert service.resume_all() == 0  # not before its backoff
+    service.clock = lambda: time.time() + 3600
     assert service.resume_all() == 1
     st = reader.get(f"/requests/{RID}/publish/mine?device={DEVICE}").json()
     assert st["state"] == "done" and any("during the outage" in r["body"] for r in replies(gh))
@@ -178,10 +189,11 @@ def test_a_github_outage_loses_nothing_and_resumes(gh, world):
 
 def test_the_stop_switch_stores_and_publishes_nothing_until_resumed(gh, world):
     reader, owner, data = world
+    submit(reader, {"A1": ans("first")})
     approve(owner, data)
     assert owner.post(f"/requests/{RID}/publish", json={"action": "stop"}).json()["stopped"] is True
     assert submit(reader, {"A1": ans("held")}).json()["state"] == "paused"
-    assert not replies(gh)
+    assert not any("held" in r["body"] for r in replies(gh))
     overview = owner.post(f"/requests/{RID}/publish", json={"action": "resume"}).json()
     assert overview["stopped"] is False and overview["readers"][0]["state"] == "done"
     assert any("held" in r["body"] for r in replies(gh))
@@ -189,14 +201,15 @@ def test_the_stop_switch_stores_and_publishes_nothing_until_resumed(gh, world):
 
 def test_one_publisher_per_reader_and_a_later_submission_is_never_stranded(gh, world):
     reader, owner, data = world
+    submit(reader, {"A1": ans("first")})
     approve(owner, data)
     rk = reader_key(f"device:{DEVICE}", Store(data).salt)
     lock = data / "publish" / RID / "leases" / f"{rk}.lock"
     with _try_lease(lock) as mine:
         assert mine  # another worker holds the lease: the submit's own worker steps aside
         assert submit(reader, {"A1": ans("while busy")}).json()["state"] == "queued"
-        assert not replies(gh)
-    Publishing(data, {"gh": lambda: make_target(gh, data)}, public=True).run(RID, rk)  # the holder's look after letting go
+        assert not any("while busy" in r["body"] for r in replies(gh))
+    Publishing(data, {"gh": lambda: make_target(gh, data)}).run(RID, rk)  # the holder's look after letting go
     assert any("while busy" in r["body"] for r in replies(gh))
 
 
@@ -214,8 +227,8 @@ def test_readers_have_their_own_journals(gh, world):
 
 def test_after_recreate_a_readers_replies_return_when_they_submit_again(gh, world):
     reader, owner, data = world
-    approve(owner, data)
     submit(reader, {"A1": ans("kept")})
+    approve(owner, data)
     (d,) = [k for k, v in gh.discussions.items() if not v["deleted"]]
     gh.discussions[d]["deleted"] = True
     assert submit(reader, {"A1": ans("kept, again")}).json()["state"] == "failed"
@@ -286,3 +299,139 @@ def test_a_renamed_or_transferred_repository_keeps_its_discussion(gh, world):
 def _check(data, repo):
     record_check(data, "gh", {"passed": True, "repo": repo})  # a transfer needs a new live check (a new installation)
     return True
+
+
+# ---- the adversarial review's findings, one test each ----------------------
+
+
+def test_after_recreate_the_same_answers_submitted_again_are_copied(gh, world):
+    """A failed copy is redone without the reader having to change an answer (and setup requeues it)."""
+    reader, owner, data = world
+    submit(reader, {"A1": ans("kept")})
+    approve(owner, data)
+    (d,) = [k for k, v in gh.discussions.items() if not v["deleted"]]
+    gh.discussions[d]["deleted"] = True
+    assert submit(reader, {"A1": ans("kept, again")}).json()["state"] == "failed"
+    setup_request(data, request(), "gh", make_target(gh, data), recreate=True)
+    assert submit(reader, {"A1": ans("kept, again")}).json()["state"] == "done"  # identical: requeued, not refused
+    live = [r for r in replies(gh) if not gh.discussions[r["discussion"]]["deleted"]]
+    assert any("kept, again" in r["body"] for r in live)
+
+
+def test_the_owners_requeue_after_recreate_copies_every_reader_again(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("before")})
+    approve(owner, data)
+    (d,) = [k for k, v in gh.discussions.items() if not v["deleted"]]
+    gh.discussions[d]["deleted"] = True
+    setup_request(data, request(), "gh", make_target(gh, data), recreate=True)
+    service = Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: fn())
+    assert service.requeue(RID, why="publish-setup", every=True) == 1
+    live = [r for r in replies(gh) if not gh.discussions[r["discussion"]]["deleted"]]
+    assert any("before" in r["body"] for r in live)
+
+
+def test_a_reader_run_never_journals_the_discussion_as_gone(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("one")})
+    approve(owner, data)
+    (d,) = [k for k, v in gh.discussions.items() if not v["deleted"]]
+    gh.discussions[d]["deleted"] = True
+    submit(reader, {"A1": ans("two")})
+    (jdir,) = (data / "publish" / RID / "journal").iterdir()
+    keys = [json.loads(p.read_text())["key"] for p in (jdir / "readers").rglob("*.json")]
+    assert "discussion" not in keys  # that key is the setup's: a stale reader entry would outlive --recreate
+
+
+def test_approval_is_stored_so_no_other_process_publishes_an_unapproved_reader(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("unapproved")})
+    for service in (Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: fn()),):  # the CLI's, not public
+        assert service.resume_all() == 0
+        service.set_stopped(RID, False)
+    assert not replies(gh)
+    assert owner.get(f"/requests/{RID}/publish").json()["public"] is True
+
+
+def test_an_approval_holds_for_one_name_and_the_owner_sees_what_was_written(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("harmless")})
+    seen = owner.get(f"/requests/{RID}/publish").json()["readers"][0]
+    assert seen["answers"]["A1"]["comment"] == "harmless" and seen["state"] == "waiting-approval"
+    approve(owner, data)
+    assert submit(reader, {"A1": ans("still me")}).json()["state"] == "done"
+    assert submit(reader, {"A1": ans("now someone else")}, name="Mallory").json()["state"] == "waiting-approval"
+    assert not any("Mallory" in r["body"] for r in replies(gh))
+
+
+def test_the_stop_switch_stops_a_run_before_its_next_write(gh, world):
+    reader, owner, data = world
+    service = Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: None)  # nothing runs by itself
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    service.submit(request(), reader=rk, name="Ana", answers={"A1": ans("a"), "A2": ans("b"), "A3": ans("c")})
+    writes = len(gh.writes)
+    original = gh.__call__
+
+    pressed = []
+
+    def stop_after_one(query, variables, token):  # the owner presses Stop once, while the run is writing
+        out = original(query, variables, token)
+        if len(gh.writes) > writes and not pressed:
+            pressed.append(1)
+            service.set_stopped(RID, True)
+        return out
+
+    gh.__call__ = stop_after_one
+    target = make_target(stop_after_one, data)
+    service.targets = {"gh": lambda: target}
+    service._built.clear()
+    service.run(RID, rk)
+    assert len(gh.writes) == writes + 1  # one write, then the run stopped
+    assert service.status(RID, rk)["state"] == "paused"
+    service.spawn = lambda fn: fn()
+    service.clock = lambda: time.time() + 3600
+    service.set_stopped(RID, False)  # resuming starts what is pending
+    assert service.status(RID, rk)["state"] == "done"
+
+
+def test_a_stopped_run_backs_off_and_auth_errors_do_too(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("x")})
+    gh.down = True
+    approve(owner, data)
+    service = Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: fn())
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    now = [time.time()]
+    service.clock = lambda: now[0]
+    waits = []
+    for _ in range(3):
+        now[0] += 7200
+        service.resume_all()
+        last = service._runs(RID, rk).entries()[-1]
+        waits.append(last["retryAt"] - now[0])
+    assert waits == [120.0, 240.0, 480.0]  # doubling (from 60 s for the first stop, at the submit)
+    assert service.status(RID, rk)["why"] == "HTTP 502: GitHub is unavailable"  # the owner's view keeps the text
+    assert reader.get(f"/requests/{RID}/publish/mine?device={DEVICE}").json()["why"] == "unavailable"
+
+
+def test_answers_are_cleaned_field_by_field(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": {"comment": "ok", "at": {"x": "y" * 1000}, "rev": "1", "junk": 1}})
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    stored = Publishing(data, {}).latest(RID, rk)["answers"]
+    assert stored == {"A1": {"comment": "ok"}}
+    assert submit(reader, {"A1": {"value": "v" * 500}}).status_code == 400
+
+
+def test_a_target_gone_from_the_server_reads_as_paused(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("x")})
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    service = Publishing(data, {"other": lambda: make_target(gh, data)}, spawn=lambda fn: fn())
+    assert service.status(RID, rk)["state"] == "paused" and not service.pending(RID, rk)
+
+
+def test_a_last_event_needs_the_device_it_was_sent_from(gh, world):
+    reader, owner, data = world
+    got = reader.post(f"/requests/{RID}/publish", json={"answers": {}, "lastEvent": "e1"})
+    assert got.status_code == 400

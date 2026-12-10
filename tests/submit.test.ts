@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { aboutFacts, aboutLines } from '../viewer/about';
 import { catalogues, en } from '../viewer/i18n';
 import { createHttpSink, type PublishState } from '../viewer/persist';
-import { changesSince, stateLine } from '../viewer/submit';
+import { changesSince, nameChanged, stateLine, unfinished } from '../viewer/submit';
 
 const a = (comment?: string, value?: string) => ({ at: '2026-12-10T00:00:00Z', rev: 1, ...(comment !== undefined ? { comment } : {}), ...(value !== undefined ? { value } : {}) });
 
@@ -23,6 +23,20 @@ describe('changes not submitted', () => {
     expect(changesSince({ A1: a('one'), A2: a(undefined, 'noted'), A3: a('') }, sent)).toBe(0); // an empty answer is no answer
     expect(changesSince(undefined, undefined)).toBe(0);
   });
+
+  it('counts only items still in the request (the server drops the others), and a new name', () => {
+    expect(changesSince({ A1: a('one'), OLD: a('gone') }, { A1: { comment: 'one' } }, ['A1', 'A2'])).toBe(0);
+    expect(nameChanged('Ana  B', 'Ana B')).toBe(false);
+    expect(nameChanged('Ana', 'Ana B')).toBe(true);
+    expect(nameChanged('ana@example.org', 'A reader')).toBe(false); // an email is never kept, so never a change
+    expect(nameChanged('', 'Ana')).toBe(false);
+  });
+
+  it('lets a failed or partial copy be asked for again with nothing changed', () => {
+    expect(unfinished({ state: 'failed', why: 'setup' })).toBe(true);
+    expect(unfinished({ state: 'done', problems: { A1: 'refused' } })).toBe(true);
+    expect(unfinished({ state: 'done' })).toBe(false);
+  });
 });
 
 describe('the state line', () => {
@@ -34,11 +48,13 @@ describe('the state line', () => {
     }
   });
 
-  it('lists what was not copied, with why', () => {
-    const line = stateLine({ state: 'done', problems: { A2: 'changed or deleted on GitHub: left as it is' } }, en);
+  it('lists what was not copied, with why, from reason codes (never the server text)', () => {
+    const line = stateLine({ state: 'done', problems: { A2: 'refused' } }, en);
     expect(line.tone).toBe('warn');
-    expect(line.details).toEqual(['A2: changed or deleted on GitHub: left as it is']);
-    expect(stateLine({ state: 'failed', why: 'the Discussion was deleted' }, en).text).toContain('the Discussion was deleted');
+    expect(line.details).toEqual([`A2: ${en.pubWhy('refused')}`]);
+    expect(stateLine({ state: 'failed', why: 'setup' }, en).text).toContain(en.pubWhy('setup'));
+    expect(stateLine({ state: 'failed', why: '/srv/data: permission denied' }, en).text).not.toContain('/srv');
+    for (const t of Object.values(catalogues)) for (const code of ['setup', 'refused', 'unavailable', 'server']) expect(t.pubWhy(code).length).toBeGreaterThan(10);
   });
 });
 

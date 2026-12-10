@@ -126,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
                     _out(out)  # what failed, and nothing set up
                     return 1
             out["setup"] = setup_request(root, revs[-1]["request"], a.target, target, recreate=a.recreate)
+            from .submit import Publishing
+
+            # Copies that failed or were partial (all of them, after --recreate) are due again: the
+            # reader app's resumer makes them within a minute.
+            out["requeued"] = Publishing(root, targets, spawn=lambda fn: None).requeue(a.request_id, why="publish-setup", every=a.recreate)
         except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
             p.error(str(e))
         _out(out)
@@ -142,8 +147,8 @@ def _publish_command(p: argparse.ArgumentParser, a: argparse.Namespace, root: Pa
 
     if not valid_id(a.request_id or "x" * 8):
         p.error("not a request id")
-    env_public = os.environ.get("ANNOQUEST_PUBLIC", "").lower()
-    service = Publishing(root, load_targets(root, secret=load_secret(root)), public=env_public in ("1", "true", "yes") or not env_public, spawn=lambda fn: fn())
+    # Never public here: whether readers need approval is stored by the reader app (submit.py).
+    service = Publishing(root, load_targets(root, secret=load_secret(root)), spawn=lambda fn: fn())
     try:
         if a.cmd == "publish-status":
             _out(service.overview(a.request_id))

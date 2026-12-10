@@ -201,6 +201,12 @@ export const en = {
   pubDone: 'Submitted and copied.',
   pubDoneExcept: (n: number) => `Submitted and copied, except ${n} ${plural(n, 'answer', 'answers')}:`,
   pubFailed: (why: string) => `Submitted, but not copied: ${why}`,
+  pubWhy: (code: string) =>
+    ({
+      setup: 'copying is not set up on the sender’s side yet. Submit again once they have fixed it.',
+      refused: 'GitHub refused it. Submit again to retry; if it persists, tell the sender.',
+      unavailable: 'GitHub is not answering; it will be retried.',
+    })[code] ?? 'the server ran into a problem. Submit again later.',
   submitStillSending: 'Your last changes are still being sent; try again in a moment.',
   submitOffline: 'The server could not be reached. Your answers are saved here; submit again later.',
   submitRefused: (detail: string) => `Not submitted: ${detail}`,
@@ -364,6 +370,12 @@ export const fr: Messages = {
   pubDone: 'Soumis et copié.',
   pubDoneExcept: (n) => `Soumis et copié, sauf ${n} ${plural(n, 'réponse', 'réponses')} :`,
   pubFailed: (why) => `Soumis, mais pas copié : ${why}`,
+  pubWhy: (code) =>
+    ({
+      setup: "la copie n'est pas encore configurée chez l'expéditeur. Soumettez à nouveau une fois corrigé.",
+      refused: "GitHub l'a refusé. Soumettez à nouveau pour réessayer ; si cela persiste, prévenez l'expéditeur.",
+      unavailable: 'GitHub ne répond pas ; un nouvel essai sera fait.',
+    })[code] ?? 'le serveur a rencontré un problème. Soumettez à nouveau plus tard.',
   submitStillSending: 'Vos dernières modifications sont encore en cours d’envoi ; réessayez dans un instant.',
   submitOffline: 'Le serveur est injoignable. Vos réponses sont enregistrées ici ; soumettez à nouveau plus tard.',
   submitRefused: (detail) => `Non soumis : ${detail}`,

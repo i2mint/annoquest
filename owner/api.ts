@@ -49,6 +49,8 @@ export const PublishOverview = z.object({
         name: z.string().nullish(),
         n: z.number().nullish(),
         at: z.string().nullish(),
+        /** What the reader submitted, by item: shown so an approval is informed. */
+        answers: z.record(z.string(), z.object({ value: z.unknown().optional(), comment: z.string().optional() }).passthrough()).default({}),
         state: z.string(),
         why: z.string().nullish(),
         problems: z.record(z.string(), z.string()).default({}),

@@ -112,12 +112,15 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - GitHub's secondary limits are 80 content creations a minute and 500 an hour. GraphQL can report them in `errors` on an HTTP 200, and with no `retry-after` the wait is at least a minute [10][11].
   - annoquest budgets well below that: by default 20 writes a minute and 300 an hour, one token bucket shared across processes under a file lock, with a fair share per request.
   - Per request: a cap on submissions per reader per hour and on replies per reader, and a switch the owner turns to stop publishing.
-  - In public mode, a new reader's first submission waits for the owner's approval on the owner page. A leaked link can then fill annoquest's store, as it can today, but it cannot post through the owner's App.
+  - In public mode, a new reader's first submission waits for the owner's approval on the owner page, which shows what the reader wrote. A leaked link can then fill annoquest's store, as it can today, but it cannot post through the owner's App.
+  - That a request needs approval is stored with it (by the public reader app, at the first submission), so the owner app, the CLI or a resumer configured differently cannot publish an unapproved reader. An approval holds for the name the reader submitted under: a new name waits for a new one.
+  - The stop switch is checked before every write, so a run in progress stops at its next write.
   - Worked budget: 50 notes cost 51 writes once at setup. A reader who comments on 10 notes costs 10 to 11 writes. That is about 25 such readers an hour within the default budget.
 - **Failure**:
-  - Only network errors, 5xx and rate-limit errors are retried, with backoff and a cap. Pending jobs resume when a worker restarts.
+  - Only network errors, 5xx, rate-limit and token errors are retried: the run stops and is resumed later, after a wait that doubles from a minute up to an hour, by at most a few workers per process. Pending jobs resume when a worker restarts.
+  - A reader is told a reason code (`setup`, `refused`, `unavailable`, `server`), never GitHub's or the server's own text, which the owner sees.
   - A validation error, NOT_FOUND, FORBIDDEN, a locked Discussion or an oversized body fails that one write. The failure is recorded with its reason, and the job carries on with the rest.
-  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only the owner's `publish-setup --recreate` makes a new one (readers' replies return when they submit again).
+  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only the owner's `publish-setup --recreate` makes a new one. That setup requeues every reader's latest submission, so their replies return within a minute; any setup or reset requeues the copies that failed or were partial, and a reader who submits the same answers again after a failure asks for the copy again.
   - In every case the reader's answers are already in annoquest's store and on their device, so a GitHub failure can delay the copy but never lose what was written.
 - **Privacy**:
   - The repository is the operator's choice, made once per target and bound per request by the owner.
@@ -134,15 +137,15 @@ A bound repository, or the App, may later move to another owner, typically from 
 
 - **The repository**: its id and node id survive a transfer (confirmed for the numeric id; likely for the node id, which is built from it). Its discussions move with it, with the same numbers, node ids and categories (likely), and old URLs redirect (confirmed). A redirect is lost if a repository with the old name is created at the old owner.
 - **The App**: a private App can only be installed on the account that owns it, so once the repository belongs to an organization, an App still owned by the person cannot reach it. The App is transferred to the organization (an organization owner approves) and installed there, on that repository only: a new installation, with a new id. Its App id, slug and bot user survive the transfer (likely), so the comments it wrote are still its own to update and delete.
-- **annoquest**: the binding names the target, and the journals are named by the repository's node id, so neither changes. The installation is looked up from the repository on each token, so it needs no configuration.
+- **annoquest**: the binding names the target, and the journals are named by the repository's node id, so neither changes. The installation is looked up from the repository when a process first mints a token, and again after a mint is refused, so it needs no configuration; but a running app keeps the repository name it read from `targets.json`, so the apps are restarted after that file changes.
 
 What has to be redone, in this order:
 
-1. `publish-stop <id>` for each bound request (submissions are still stored).
+1. `publish-stop <id>` for each bound request (submissions are still stored; a run in progress stops at its next write). Wait until `publish-status <id>` shows no reader `publishing`: a run that loses access mid-way would record its notes as deleted.
 2. Transfer the repository; the new owner accepts.
 3. Transfer the App; an owner of the receiving organization approves. Install it on the organization, for that repository only.
-4. The new owner generates a private key. Replace `ANNOQUEST_GITHUB_PRIVATE_KEY_B64` in the server's environment, restart, and only then revoke the old key.
-5. In `targets.json`, set `repo` to the new `owner/name` (and `app`, if the slug changed).
+4. The new owner generates a private key. Replace `ANNOQUEST_GITHUB_PRIVATE_KEY_B64` in the server's environment.
+5. In `targets.json`, set `repo` to the new `owner/name` (and `app`, if the slug changed). Then restart both apps (the reader app and the owner app), and only then revoke the old key.
 6. `publish-setup <id> --target <name> --check`: a new live check for the new name and installation, then a reconcile that should write nothing.
 7. `publish-stop <id> --resume`, then `publish-status <id>`: no failures. The next submit that changes a reply checks that the App can still edit its old comments.
 

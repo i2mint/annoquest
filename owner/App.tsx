@@ -482,6 +482,18 @@ function Publishing({ id }: { id: string }) {
                   </button>
                 </span>
               ))}
+              {!r.approved && Object.keys(r.answers).length > 0 && (
+                <details>
+                  <summary className="small">What {r.name ?? 'this reader'} submitted ({Object.keys(r.answers).length})</summary>
+                  <ul className="small">
+                    {Object.entries(r.answers).map(([item, a]) => (
+                      <li key={item}>
+                        <strong>{item}</strong>: {[Array.isArray(a.value) ? a.value.join(', ') : a.value === true ? '✓' : (a.value as string | undefined), a.comment].filter(Boolean).join(' · ')}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               {!r.approved && (
                 <button className="primary" disabled={busy === r.reader} onClick={() => act(r.reader, { action: 'approve', reader: r.reader })}>
                   {busy === r.reader ? 'Approving…' : 'Approve and copy'}

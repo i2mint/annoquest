@@ -60,7 +60,6 @@ def mk_owner_app(
     page: str | os.PathLike | None = None,
     api_prefix: str = "/api",
     targets: dict | None = None,
-    public: bool | None = None,
     publish_options: dict | None = None,
 ) -> Starlette:
     """Make the owner's app.
@@ -75,9 +74,6 @@ def mk_owner_app(
     :param targets: publish targets by name, as for the reader app (default: the data directory's
         ``targets.json``; none without it). The owner approves readers, stops and resumes
         publishing, and clears flags here (docs/adr/0001-publish-targets.md).
-    :param public: whether the reader app is public, so a reader's first submission waits for the
-        owner's approval (default: ``$ANNOQUEST_PUBLIC``, and true when unset: a wrong guess then
-        only delays a reader until the reader app publishes it).
     :param publish_options: keyword arguments for ``submit.Publishing`` (no resumer thread by
         default here: the reader app runs it).
     """
@@ -86,9 +82,8 @@ def mk_owner_app(
     owner_set = {o.strip().lower() for o in owners or [] if o.strip()}
     api = api_prefix.rstrip("/")
     page_path = Path(page) if page else next((p for p in OWNER_PAGE_CANDIDATES if p.is_file()), None)
-    env_public = os.environ.get("ANNOQUEST_PUBLIC", "").lower()
-    public = (env_public in ("1", "true", "yes") or not env_public) if public is None else public
-    publishing = _publishing(store, targets, lambda: load_secret(store.root), public=public, options={"resume_every": None, **(publish_options or {})})
+    # Never public here: whether a request's readers need approval is stored by the reader app (submit.py).
+    publishing = _publishing(store, targets, lambda: load_secret(store.root), public=False, options={"resume_every": None, **(publish_options or {})})
 
     def refused(req: Request) -> Response | None:
         if not owner_set:

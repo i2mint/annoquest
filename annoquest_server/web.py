@@ -368,7 +368,7 @@ def mk_app(
         reader, err = submitter(req, req.query_params.get("device"))
         if err:
             return err
-        return JSONResponse(await run_in_threadpool(publishing.status, rid, reader))
+        return JSONResponse(await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True)))
 
     async def publish_submit(req: Request):
         rid = req.path_params["rid"]
@@ -388,22 +388,29 @@ def mk_app(
         reader, err = submitter(req, data.get("device"))
         if err:
             return err
-        last = data.get("lastEvent")
+        last, device = data.get("lastEvent"), data.get("device")
         if last is not None:
             # The submission must not get ahead of the event log: answer "still sending" until the
             # reader's last event is stored, so what is copied to the target is also on the record.
-            batches = store.events(rid, by=user) if (header or dev_user) else store.events(rid, device=data["device"])
-            if not any(e.get("id") == last for b in batches for e in b.get("events") or []):
+            # Only the submitting device's own folder is read (the sink posts from it), off the event loop.
+            if not isinstance(device, str) or not device or len(device) > 64:
+                return _err(400, "Say which device (device).")
+
+            def stored() -> bool:
+                mine = [b for b in store.events(rid, device=device) if not (header or dev_user) or b.get("by") == user]
+                return any(e.get("id") == last for b in mine for e in b.get("events") or [])
+
+            if not await run_in_threadpool(stored):
                 return _err(409, "Your last changes are still being saved; submit again in a moment.")
         name = data.get("name") if isinstance(data.get("name"), str) else None
         if header or dev_user:
             listed = next((r for r in request.get("readers") or [] if (r.get("email") or "").lower() == user), None)
             name = (listed or {}).get("name") or name
         try:
-            status = await run_in_threadpool(lambda: publishing.submit(request, reader=reader, name=name, answers=data.get("answers")))
+            await run_in_threadpool(lambda: publishing.submit(request, reader=reader, name=name, answers=data.get("answers")))
         except SubmitRefused as e:
             return _err(e.status, e.detail)
-        return JSONResponse(status, status_code=202)
+        return JSONResponse(await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True)), status_code=202)
 
     async def group_endpoint(req: Request):
         """A review group's comments (and the owner's resolves), for a holder of the group's link."""

@@ -38,6 +38,8 @@ The server adapter is a small Python ASGI app (`annoquest_server`, in this repo)
 
 **Registration rule.** Only a request's sender (its `requester.email`, or a configured owner) can register it on a server, and a request is registered once. The sender therefore opens the link before sending it: the viewer registers it and shows a *preview* banner, and nothing the sender clicks is sent. If someone else registers the id first, they can only do it by naming themselves as sender, and the real sender's preview then gets a conflict (HTTP 409) and an error saying the link does not match. Nothing is taken over quietly, but the sender must make a fresh request. The residual risk is a reader who gets the link before the sender has opened it: that is the step the sender must not skip. A reader who opens a request that is not yet registered keeps their answers on the device; they are sent once it exists.
 
+**Publish targets** (designed in [ADR 0001](adr/0001-publish-targets.md)): on Submit, the server copies a reader's answers to a target the owner bound to the request, a GitHub Discussion first. It is a copy, made by the server and redone or refused there; the sink and the event log stay the record.
+
 **NOT seams** (written directly, on purpose): the anchoring algorithm (exact match, then context-scored fuzzy match), the highlight mechanism (CSS Custom Highlight API with a `<mark>` fallback), the guide panel's layout, the summary's markdown format, the CLI's argument parsing.
 
 ## Surfaces

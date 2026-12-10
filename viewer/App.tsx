@@ -23,6 +23,7 @@ import { groupThreads, type Thread, type ThreadComment } from '../src/events';
 import { mergeResponses, readerMarkdown } from '../src/collect';
 import { adoptDevice, forgetDevice, resumeLink } from './device';
 import { MoreInfo, aboutFacts } from './about';
+import { SubmitPanel } from './submit';
 const TONE_CLASS: Record<Option['tone'], string> = { positive: 'tone-pos', neutral: 'tone-neu', attention: 'tone-att', blocking: 'tone-blk' };
 
 // ---------------------------------------------------------------------------
@@ -53,9 +54,19 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   const view = useViewer((s) => s.view);
   const current = useViewer((s) => s.current);
   const pages = useViewer((s) => s.pages);
-  const { go, setView, setSeen } = useViewer.getState();
+  const { go, setView, setSeen, setPublish } = useViewer.getState();
   const t = useT();
   const items = useMemo(() => queue(request, reader.id), [request, reader.id]);
+  const preview = useViewer((s) => s.preview);
+  // Submit exists only when the sender bound this request to a publish target (ADR 0001): ask once.
+  useEffect(() => {
+    if (!sink || preview || !request.items.length) return;
+    let live = true;
+    void sink.publishState().then((p) => live && setPublish(p ?? null));
+    return () => {
+      live = false;
+    };
+  }, [sink, preview, request.id]);
   /** No items: a freeform request (the reader highlights and comments on anything). */
   const freeform = items.length === 0;
   // A draft kept from before a reload reopens where it was: the edit box of a saved comment, or the new one.
@@ -849,6 +860,7 @@ function SelectionBox({ selection, url, restored, onDone }: { selection: { doc: 
 function Done({ request, items, sink }: { request: Request; items: Item[]; sink: HttpSink | null }) {
   const responses = useViewer((s) => s.responses);
   const s = useViewer((x) => x.sink);
+  const publish = useViewer((x) => x.publish);
   const { finish } = useViewer.getState();
   const [copied, setCopied] = useState(false);
   const t = useT();
@@ -872,7 +884,11 @@ function Done({ request, items, sink }: { request: Request; items: Item[]; sink:
       <h2>{left ? t.nOfTotalAnswered(n, items.length) : t.allDoneThanks}</h2>
       {left > 0 && <p>{t.comeBack(left)}</p>}
       {request.sink.kind === 'http' ? (
-        <p>{s.kind === 'sent' ? t.answersSent : t.answersWillSend}</p>
+        <>
+          {/* With Submit, "sent" means saved: copying is the reader's own step. */}
+          <p>{s.kind === 'sent' ? (publish ? t.aboutSaved : t.answersSent) : t.answersWillSend}</p>
+          <SubmitPanel sink={sink} />
+        </>
       ) : (
         <>
           <p>{t.shareReplyLink(request.requester?.name ?? t.theRequester)}</p>
@@ -908,7 +924,8 @@ function About({ request }: { request: Request }) {
   const serverUser = useViewer((s) => s.serverUser);
   const preview = useViewer((s) => s.preview);
   const group = useViewer((s) => !!s.group);
-  return <MoreInfo facts={aboutFacts({ request, reader, serverUser, preview, group })} t={t} />;
+  const publishTo = useViewer((s) => s.publish?.where);
+  return <MoreInfo facts={aboutFacts({ request, reader, serverUser, preview, group, publishTo })} t={t} />;
 }
 
 /** The freeform panel's head: the instructions, "More information" (which says what is recorded), and a name. */

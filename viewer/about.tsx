@@ -23,6 +23,8 @@ export interface AboutFacts {
   recognised: Recognised;
   /** In a review group: every member sees every comment. */
   group: boolean;
+  /** Where Submit copies the reader's replies (a publish target the sender bound), when it does. */
+  publishTo?: string;
 }
 
 /**
@@ -36,22 +38,24 @@ export function aboutFacts({
   serverUser,
   preview,
   group,
+  publishTo,
 }: {
   request: Pick<Request, 'sink' | 'track'>;
   reader: Partial<Pick<Reader, 'id'>>;
   serverUser: string | null;
   preview: boolean;
   group: boolean;
+  publishTo?: string | null;
 }): AboutFacts {
   const sends = request.sink.kind === 'http' && !preview;
   const recognised: Recognised = !sends ? 'browser' : serverUser ? 'account' : reader.id ? 'link' : 'device';
-  return { sends, tracks: sends && !!request.track, recognised, group: sends && group };
+  return { sends, tracks: sends && !!request.track, recognised, group: sends && group, ...(sends && publishTo ? { publishTo } : {}) };
 }
 
-/** The panel's sentences, in order: what is sent, what is recorded, coming back, who you are here, who sees it. */
+/** The panel's sentences, in order: what is sent (and, with Submit, where it is copied), what is recorded, coming back, who you are here, who sees it. */
 export function aboutLines(f: AboutFacts, t: Messages): string[] {
   if (!f.sends) return [t.aboutLocal, t.aboutEdit];
-  const lines = [t.aboutSent];
+  const lines = f.publishTo ? [t.aboutSaved, t.aboutPublish(f.publishTo)] : [t.aboutSent];
   if (f.tracks) lines.push(t.aboutTracked);
   lines.push(t.aboutEdit);
   if (f.recognised === 'account') lines.push(t.aboutAccount);

@@ -6,7 +6,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { contentLink } from '../src/content';
 import { exportLog, exportMarkdown, groupThreads, type Export, type ReaderLog } from '../src/events';
 import type { Request } from '../src/spec';
-import { api, type RequestSummary } from './api';
+import { api, type PublishAction, type PublishOverview, type RequestSummary } from './api';
 import { navigate, parseRoute, useHash } from './route';
 
 type Loaded<T> = { key: string; data?: T; error?: string };
@@ -239,6 +239,7 @@ function RequestPage({ d, reload }: { d: RequestData; reload: () => void }) {
         </div>
         {d.rejected > 0 && <p className="muted small">{plural(d.rejected, 'stored batch', 'stored batches')} could not be read and are left out.</p>}
       </section>
+      {request.items.length > 0 && <Publishing id={request.id} />}
       <section>
         <h2>{plural(readers.length, 'reader')}</h2>
         {readers.length === 0 && <p className="muted">Nobody has opened it yet.</p>}
@@ -382,5 +383,114 @@ function ReaderPage({ d, r, reload }: { d: RequestData; r: ReaderLog; reload: ()
         </table>
       </section>
     </>
+  );
+}
+
+const STATE_TEXT: Record<string, string> = {
+  none: 'nothing submitted',
+  'waiting-approval': 'waiting for your approval',
+  paused: 'paused (stop switch)',
+  queued: 'queued',
+  publishing: 'being copied',
+  retrying: 'not copied yet: GitHub unavailable, will retry',
+  done: 'copied',
+  failed: 'not copied',
+};
+
+/**
+ * Submit, as the owner runs it (ADR 0001): where answers are copied, the stop switch, each reader's
+ * latest submission and its copy, approvals (public mode), and what is flagged (changed or deleted on
+ * GitHub), with a reset that lets the next write replace it. Shown only for a bound request.
+ */
+function Publishing({ id }: { id: string }) {
+  const got = useLoad(`publish:${id}`, () => api.publish(id));
+  const [now, setNow] = useState<PublishOverview | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const o = now ?? got.data;
+  if (!o || !o.bound) return null;
+  const act = (key: string, body: PublishAction) => {
+    setBusy(key);
+    setError(null);
+    api.publishAction(id, body).then(
+      (next) => (setNow(next), setBusy(null)),
+      (e: Error) => (setError(e.message), setBusy(null)),
+    );
+  };
+  const notes = Object.entries(o.notes ?? {});
+  return (
+    <section>
+      <h2>Submit</h2>
+      <p className="small">
+        Readers' answers are copied to <strong>{o.where ?? o.target}</strong> when they submit
+        {o.public ? '; a new reader waits for your approval' : ''}.
+      </p>
+      <div className="actions">
+        {o.stopped ? (
+          <button disabled={busy === 'switch'} onClick={() => act('switch', { action: 'resume' })}>
+            {busy === 'switch' ? 'Resuming…' : 'Resume publishing'}
+          </button>
+        ) : (
+          <button disabled={busy === 'switch'} onClick={() => act('switch', { action: 'stop' })}>
+            {busy === 'switch' ? 'Stopping…' : 'Stop publishing'}
+          </button>
+        )}
+        <button onClick={() => (setNow(null), got.reload())}>Refresh</button>
+      </div>
+      {o.stopped && <p className="muted small">Stopped: submissions are stored, nothing is copied until you resume.</p>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {notes.length > 0 && (
+        <>
+          <h3>Flagged notes</h3>
+          <ul className="small">
+            {notes.map(([key, why]) => (
+              <li key={key}>
+                {key}: {why}{' '}
+                <button disabled={busy === key} onClick={() => act(key, { action: 'reset', key })}>
+                  {busy === key ? 'Resetting…' : 'Reset'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {(o.readers ?? []).length === 0 ? (
+        <p className="muted">Nobody has submitted yet.</p>
+      ) : (
+        <ul className="cards">
+          {(o.readers ?? []).map((r) => (
+            <li key={r.reader} className="card">
+              <strong>{r.name ?? r.reader}</strong>
+              <span className="small">
+                Submission {r.n} · {when(r.at)} · {STATE_TEXT[r.state] ?? r.state}
+                {r.why ? `: ${r.why}` : ''}
+              </span>
+              {Object.entries(r.problems).map(([item, why]) => (
+                <span key={item} className="muted small">
+                  {item}: {why}
+                </span>
+              ))}
+              {Object.entries(r.flagged).map(([key, why]) => (
+                <span key={key} className="muted small">
+                  {key.split(':').pop()}: {why}{' '}
+                  <button disabled={busy === key} onClick={() => act(key, { action: 'reset', key, reader: r.reader })}>
+                    {busy === key ? 'Resetting…' : 'Reset'}
+                  </button>
+                </span>
+              ))}
+              {!r.approved && (
+                <button className="primary" disabled={busy === r.reader} onClick={() => act(r.reader, { action: 'approve', reader: r.reader })}>
+                  {busy === r.reader ? 'Approving…' : 'Approve and copy'}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

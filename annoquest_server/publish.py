@@ -238,15 +238,25 @@ class Journal:
 
     File names are strictly increasing nanosecond stamps within a process; across processes, the
     entries of one key come from one writer at a time (see the module's invariant).
+
+    With a `parent`, the journal reads the parent's entries and its own, in stamp order, and
+    writes only its own: a reader's journal sees the setup's notes without one reader's entries
+    ever being read for another's.
     """
 
     root: Path
+    parent: Journal | None = None
     _last: int = field(default=0, init=False, repr=False)
+
+    def _files(self) -> list[Path]:
+        d = Path(self.root)
+        own = list(d.glob("*.json")) if d.is_dir() else []
+        return sorted([*own, *(self.parent._files() if self.parent else [])], key=lambda p: p.name)
 
     def append(self, entry: dict, state: dict | None = None) -> None:
         """Write `entry`; fold it into `state` too, when given, so a caller's snapshot stays current."""
         d = Path(self.root)
-        newest = max((int(p.stem.split("-")[0]) for p in d.glob("*.json")), default=0) if d.is_dir() else 0
+        newest = max((int(p.stem.split("-")[0]) for p in self._files()), default=0)
         self._last = max(time.time_ns(), self._last + 1, newest + 1)
         if not _write_once(d / f"{self._last:020d}-{secrets.token_hex(3)}.json", {**entry, "at": _now()}):
             raise OSError("journal entry not written")
@@ -254,8 +264,7 @@ class Journal:
             _fold(state, entry)
 
     def entries(self) -> list[dict]:
-        d = Path(self.root)
-        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(d.glob("*.json"))] if d.is_dir() else []
+        return [json.loads(p.read_text(encoding="utf-8")) for p in self._files()]
 
     def state(self) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -407,10 +416,15 @@ def safe_text(text: str) -> str:
 _EMAILISH = re.compile(r"\S+@\S+\.\S+")
 
 
+def plain_name(name: str | None) -> str:
+    """A name as one line of visible text, at most `NAME_MAX` characters; never an email address (then "A reader")."""
+    n = " ".join(_visible(str(name or ""), keep="\u200d").split())
+    return "A reader" if not n or _EMAILISH.search(n) else n[:NAME_MAX]
+
+
 def display_name(name: str | None) -> str:
     """A name as one escaped line of plain text, at most `NAME_MAX` characters; never an email address."""
-    n = " ".join(_visible(str(name or ""), keep="\u200d").split())
-    n = "A reader" if not n or _EMAILISH.search(n) else n[:NAME_MAX]
+    n = plain_name(name)
     n = re.sub(r"([\\`*_{}\[\]()#+\-.!|~])", r"\\\1", n)
     return safe_text(n)
 
@@ -482,8 +496,10 @@ class Target(Protocol):
     """A publish target: idempotent, recorded in the journal it is given."""
 
     def check(self) -> dict: ...
+    def place(self) -> str: ...
     def setup(self, request: dict, *, journal: Journal) -> dict: ...
     def publish(self, job: PublishJob, *, journal: Journal) -> dict: ...
+    def reset(self, key: str, *, journal: Journal) -> str: ...
 
 
 _PACE_KEY: ContextVar[str | None] = ContextVar("annoquest_pace_key", default=None)
@@ -591,6 +607,10 @@ class GitHubDiscussionTarget:
                 raise GitHubError("fail", f"{self.repo} has no discussion category named {self.category!r}")
             self._repo = {"id": r["id"], "visibility": r["visibility"], "category": cat, "owner": owner, "name": name}
         return self._repo
+
+    def place(self) -> str:
+        """Where this target writes, by an id that survives a rename or a transfer: the repository's node id."""
+        return self._info()["id"]
 
     def _discussions(self) -> list[dict]:
         """Every discussion of the category, oldest first."""
@@ -818,6 +838,11 @@ class GitHubDiscussionTarget:
         if too_long:
             raise ValueError(f"too long to post (over {BODY_MAX} characters once rendered): {', '.join(too_long)}")
         state = journal.state()
+        if recreate and (state.get("discussion") or {}).get("node") and state["discussion"]["op"] != "gone":
+            try:  # a reader's publish may have been the one to find it deleted (in their own journal)
+                self._live_discussion(journal, state)
+            except NotReady:
+                pass  # now journalled as gone here too
         if recreate and (state.get("discussion") or {}).get("op") == "gone":
             for key, s in list(state.items()):
                 if s["node"] or key == "discussion":
@@ -873,6 +898,24 @@ class GitHubDiscussionTarget:
         report["discussion"] = discussion
         return report
 
+    # ---- the owner's reset ----
+    def reset(self, key: str, *, journal: Journal) -> str:
+        """Clear a flag (or a 'gone') on one key: re-adopt the node's current body as ours, so the next
+        setup or submit writes over it; a node gone from GitHub is forgotten, so it is made again.
+        Run under the lease of the journal's writer. Returns what was done."""
+        state = journal.state()
+        s = state.get(key)
+        if not s:
+            raise ValueError(f"nothing is journalled under {key!r}")
+        if key == "discussion":
+            raise ValueError("a deleted Discussion is made again with publish-setup --recreate")
+        now = self._comment(s["node"]) if s.get("node") else None
+        if now is None:
+            journal.append({"op": "deleted", "key": key, "node": s.get("node"), "why": "reset by the owner: gone from GitHub"}, state)
+            return "forgotten (it will be made again)"
+        journal.append({"op": "done", "key": key, "node": s["node"], "hash": _hash(now["body"]), "why": "reset by the owner"}, state)
+        return "re-adopted (the next write replaces it)"
+
     # ---- publish ----
     def publish(self, job: PublishJob, *, journal: Journal) -> dict:
         """Put one reader's answers under the notes: create, update or withdraw their replies; idempotent."""
@@ -888,6 +931,8 @@ class GitHubDiscussionTarget:
         discussion = self._live_discussion(journal, state)
         rtag = tag(self.secret, "request", job.request["id"])
         ktag = tag(self.secret, "reader", job.request["id"], job.reader)
+        # Reply keys name their Discussion: after `--recreate`, a reader's replies in the deleted one are not theirs to keep.
+        prefix = f"reply:{hashlib.sha256(discussion.encode('utf-8')).hexdigest()[:8]}:{ktag}:"
         report: dict = {"created": [], "updated": [], "flagged": [], "failed": [], "errors": {}, "deleted": []}
 
         def failed(item_id: str, why: str) -> None:
@@ -917,7 +962,7 @@ class GitHubDiscussionTarget:
 
         def reply_key(n: dict) -> str | None:
             m = read_marker(n.get("body", ""))
-            return f"reply:{ktag}:{m['i']}" if m and m.get("r") == rtag and m.get("k") == ktag else None
+            return f"{prefix}{m['i']}" if m and m.get("r") == rtag and m.get("k") == ktag else None
 
         self._dedupe(journal, state, [r for c in listing() for r in c["replies"]], reply_key, M_DELETE_COMMENT, report)
         cache.pop("c", None)  # deletions changed the listing
@@ -930,7 +975,7 @@ class GitHubDiscussionTarget:
                 self._ensure(
                     journal,
                     state,
-                    f"reply:{ktag}:{item_id}",
+                    f"{prefix}{item_id}",
                     body,
                     create=lambda parent=parent, body=body: self._call(M_ADD_COMMENT, {"discussion": discussion, "body": body, "replyTo": parent}, write=True)["addDiscussionComment"]["comment"]["id"],
                     find=lambda fresh, parent=parent, item_id=item_id: (fresh and cache.pop("c", None), next(iter(self._matching(replies_of(parent), {"r": rtag, "i": item_id, "k": ktag})), None))[1],
@@ -939,7 +984,6 @@ class GitHubDiscussionTarget:
             except GitHubError as e:
                 failed(item_id, str(e))
         # Withdrawn: a reply of this reader for an answer they no longer give is deleted (an edit would keep its history).
-        prefix = f"reply:{ktag}:"
         for key, s in list(state.items()):
             item_id = key[len(prefix):] if key.startswith(prefix) else None
             if item_id is None or item_id in bodies or not s["node"] or s["op"] in ("gone", "flagged"):
@@ -993,8 +1037,7 @@ TARGET_KINDS: dict[str, Callable[..., Target]] = {"github-discussion": _github_d
 def load_targets(root: Path, *, secret: bytes, env: dict | None = None, graphql: Graphql = http_graphql) -> dict[str, Callable[[], Target]]:
     """The operator's targets by name, each built on first use (so a missing key fails only when used)."""
     env = os.environ if env is None else env
-    p = Path(root) / TARGETS_FILE
-    config = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    config = target_config(root)
 
     def build(name: str, c: dict) -> Callable[[], Target]:
         def make() -> Target:
@@ -1022,14 +1065,28 @@ def record_check(root: Path, target: str, result: dict) -> None:
     Journal(_check_dir(root, target, result.get("repo", ""))).append({"key": "check", "op": "done", **result})
 
 
-def journal_for(root: Path, request_id: str, target: str, repo: str) -> Journal:
-    """A request's journal for one target on one repository: node ids never leak from one to another."""
-    return Journal(publish_dir(root, request_id) / "journal" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', target)}-{hashlib.sha256(repo.encode('utf-8')).hexdigest()[:12]}")
+def journal_for(root: Path, request_id: str, target: str, place: str) -> Journal:
+    """A request's journal for one target at one place (`Target.place`: for GitHub, the repository's
+    node id, which a rename or a transfer keeps): node ids never leak from one repository to another,
+    and a transferred repository keeps its journal."""
+    return Journal(publish_dir(root, request_id) / "journal" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', target)}-{hashlib.sha256(place.encode('utf-8')).hexdigest()[:12]}")
+
+
+def reader_journal(root: Path, request_id: str, target: str, place: str, reader: str) -> Journal:
+    """One reader's journal: their own folder under the request's, reading the request's notes too."""
+    base = journal_for(root, request_id, target, place)
+    return Journal(Path(base.root) / "readers" / reader, parent=base)
 
 
 def binding(root: Path, request_id: str) -> str | None:
     p = publish_dir(root, request_id) / "binding.json"
     return json.loads(p.read_text())["target"] if p.is_file() else None
+
+
+def target_config(root: Path) -> dict[str, dict]:
+    """The operator's targets file as written (no secrets in it): what a reader is told about where replies go."""
+    p = Path(root) / TARGETS_FILE
+    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
 
 
 def setup_request(root: Path, request: dict, target_name: str, target: Target, *, recreate: bool = False) -> dict:
@@ -1042,7 +1099,7 @@ def setup_request(root: Path, request: dict, target_name: str, target: Target, *
         bound = binding(root, request["id"])
         if bound not in (None, target_name):
             raise NotReady(f"request {request['id']} is bound to target {bound!r}, not {target_name!r}")
-        report = target.setup(request, journal=journal_for(root, request["id"], target_name, repo), recreate=recreate)
+        report = target.setup(request, journal=journal_for(root, request["id"], target_name, target.place()), recreate=recreate)
         if bound is None:
             _write_once(d / "binding.json", {"target": target_name, "at": _now()})
         return report

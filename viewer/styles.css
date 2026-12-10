@@ -132,3 +132,12 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
 @media (max-width: 760px) {
   .layout.freeform { grid-template-rows: 60vh minmax(0, 1fr); }
 }
+
+/* Submit (a publish target the sender bound): the control, the state line, what was not copied. */
+.submit-panel { display: grid; gap: 6px; margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.submit-panel .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.pub-state { margin: 0; font-size: 13px; }
+.pub-state.info { color: var(--muted); }
+.pub-state.warn, .pub-state.error { color: var(--att); }
+.pub-problems { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+.pub-state.ok { color: var(--pos); }

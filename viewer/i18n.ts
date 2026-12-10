@@ -184,6 +184,26 @@ export const en = {
     'You are recognised by this device and browser, not by an account or a name. Open this link on another device or browser and you are a new reader there: what you write there is saved too, but you will not see what you wrote here, and the sender sees two readers.',
   aboutResume: 'To carry on from here elsewhere, use “Continue on another device”, below your comments: it gives you a private link.',
   aboutOwnerOnly: 'The person who sent you this link sees what you write; other readers of the link do not.',
+  aboutSaved: 'What you write is saved as you write it.',
+  aboutPublish: (where: string) =>
+    `When you submit, your replies are copied to a GitHub discussion (${where}) under the name you gave, and a later submit updates them. Text posted there may stay in GitHub's history and notification emails, even after you change or withdraw it.`,
+
+  // Submitting (a publish target the sender set up: see submit.tsx)
+  submit: 'Submit',
+  submitAgain: 'Submit again',
+  submitting: 'Submitting…',
+  changesNotSubmitted: (n: number) => `${n} ${plural(n, 'change', 'changes')} not submitted`,
+  pubNone: 'Not submitted yet.',
+  pubWaiting: 'Submitted. It will be copied once the sender approves it.',
+  pubPaused: 'Submitted. The sender has paused copying; it will resume.',
+  pubQueued: 'Submitted, being copied…',
+  pubRetrying: 'Submitted. Not copied yet: GitHub is not answering, so it will be retried.',
+  pubDone: 'Submitted and copied.',
+  pubDoneExcept: (n: number) => `Submitted and copied, except ${n} ${plural(n, 'answer', 'answers')}:`,
+  pubFailed: (why: string) => `Submitted, but not copied: ${why}`,
+  submitStillSending: 'Your last changes are still being sent; try again in a moment.',
+  submitOffline: 'The server could not be reached. Your answers are saved here; submit again later.',
+  submitRefused: (detail: string) => `Not submitted: ${detail}`,
 };
 
 export type Messages = typeof en;
@@ -328,6 +348,25 @@ export const fr: Messages = {
     'Cet appareil et ce navigateur vous identifient, pas un compte ni un nom. Si vous ouvrez ce lien sur un autre appareil ou navigateur, vous y êtes une nouvelle personne : ce que vous y écrivez est aussi enregistré, mais vous n’y verrez pas ce que vous avez écrit ici, et l’expéditeur verra deux personnes différentes.',
   aboutResume: 'Pour continuer ailleurs, utilisez « Continuer sur un autre appareil », sous vos commentaires : vous obtenez un lien privé.',
   aboutOwnerOnly: "La personne qui vous a envoyé ce lien voit ce que vous écrivez ; les autres lecteurs de ce lien ne le voient pas.",
+  aboutSaved: 'Ce que vous écrivez est enregistré au fur et à mesure.',
+  aboutPublish: (where) =>
+    `Quand vous soumettez, vos réponses sont copiées dans une discussion GitHub (${where}) sous le nom que vous avez donné, et une nouvelle soumission les met à jour. Ce qui y est publié peut rester dans l’historique de GitHub et dans ses e-mails de notification, même après une modification ou un retrait.`,
+
+  submit: 'Soumettre',
+  submitAgain: 'Soumettre à nouveau',
+  submitting: 'Envoi…',
+  changesNotSubmitted: (n) => `${n} ${plural(n, 'modification non soumise', 'modifications non soumises')}`,
+  pubNone: 'Pas encore soumis.',
+  pubWaiting: "Soumis. Ce sera copié dès que l'expéditeur l'aura approuvé.",
+  pubPaused: "Soumis. L'expéditeur a mis la copie en pause ; elle reprendra.",
+  pubQueued: 'Soumis, copie en cours…',
+  pubRetrying: 'Soumis. Pas encore copié : GitHub ne répond pas, un nouvel essai sera fait.',
+  pubDone: 'Soumis et copié.',
+  pubDoneExcept: (n) => `Soumis et copié, sauf ${n} ${plural(n, 'réponse', 'réponses')} :`,
+  pubFailed: (why) => `Soumis, mais pas copié : ${why}`,
+  submitStillSending: 'Vos dernières modifications sont encore en cours d’envoi ; réessayez dans un instant.',
+  submitOffline: 'Le serveur est injoignable. Vos réponses sont enregistrées ici ; soumettez à nouveau plus tard.',
+  submitRefused: (detail) => `Non soumis : ${detail}`,
 };
 
 /** Every catalogue, by language (the list is `LANGS` in `src/lang.ts`; a missing one fails the type check). */

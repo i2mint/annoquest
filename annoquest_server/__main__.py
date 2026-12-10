@@ -80,8 +80,13 @@ def main(argv: list[str] | None = None) -> int:
         _out({"request": a.request_id, "batches": Store(root).events(a.request_id)})
         return 0
     if a.cmd == "publish-setup":
-        from .publish import NotReady, load_targets, record_check, setup_request
-        from .publish import GitHubError
+        from .publish import (
+            GitHubError,
+            NotReady,
+            load_targets,
+            record_check,
+            setup_request,
+        )
 
         if not valid_id(a.request_id):
             p.error("not a request id")
@@ -97,8 +102,11 @@ def main(argv: list[str] | None = None) -> int:
             if a.check:
                 out["check"] = target.check()
                 record_check(root, a.target, out["check"])
+                if not out["check"]["passed"]:
+                    _out(out)  # what failed, and nothing set up
+                    return 1
             out["setup"] = setup_request(root, revs[-1]["request"], a.target, target)
-        except (NotReady, GitHubError, ValueError) as e:
+        except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
             p.error(str(e))
         _out(out)
         return 0

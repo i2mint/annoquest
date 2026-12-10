@@ -19,6 +19,7 @@ from annoquest_server.publish import (
 
 SECRET = b"s" * 32
 RID = "rq-0123456789abcdef"
+KTAG = tag(SECRET, "reader", RID, "d-reader1")
 
 
 def request(*items, rid=RID, title="A report"):
@@ -84,7 +85,7 @@ def test_markers_carry_hmacs_never_the_request_id_or_the_reader(gh, target, jour
     target.publish(job({"A1": ans("yes")}, reader="d-secretdevice"), journal=journal)
     for b in bodies(gh):
         assert RID not in b and "secretdevice" not in b
-    assert read_marker(gh.tops(next(iter(gh.discussions)))[1]["body"]) == {"r": tag(SECRET, RID), "i": "A1"}
+    assert read_marker(gh.tops(next(iter(gh.discussions)))[1]["body"]) == {"r": tag(SECRET, "request", RID), "i": "A1"}
 
 
 def test_setup_refuses_a_public_repository_unless_allowed(tmp_path, journal):
@@ -122,7 +123,7 @@ def test_setup_after_a_crash_between_write_and_journal_finds_the_comment(gh, tar
     # The crash: the intent was journalled and GitHub made the comment, but the server died before journalling it.
     from annoquest_server.publish import note_body
 
-    body = note_body(rev2["items"][3], tag(SECRET, RID))
+    body = note_body(rev2["items"][3], tag(SECRET, "request", RID))
     journal.append({"op": "intent", "key": "note:A4", "hash": "x"})
     gh._AddComment({"discussion": d, "body": body, "replyTo": None})
     n = len(gh.comments)
@@ -138,7 +139,7 @@ def test_a_comment_by_someone_else_with_a_copied_marker_is_not_taken_for_ours(gh
 
     journal.append({"op": "intent", "key": "note:A4", "hash": "x"})
     gh.actor = "someone"
-    gh._AddComment({"discussion": d, "body": note_body(rev2["items"][3], tag(SECRET, RID)), "replyTo": None})
+    gh._AddComment({"discussion": d, "body": note_body(rev2["items"][3], tag(SECRET, "request", RID)), "replyTo": None})
     gh.actor = "annoquest[bot]"
     report = target.setup(rev2, journal=journal)
     assert report["created"] == ["note:A4"]
@@ -155,7 +156,7 @@ def test_publish_needs_setup(target, journal):
 def test_publish_replies_under_each_note_and_sums_up_answers_without_text(gh, target, journal):
     d = target.setup(request(), journal=journal)["discussion"]
     report = target.publish(job({"A1": ans("I agree"), "A2": ans(value="agree"), "A3": ans("Needs a source", value="discuss")}), journal=journal)
-    assert sorted(report["created"]) == sorted([f"reply:{tag(SECRET, 'd-reader1')}:A1", f"reply:{tag(SECRET, 'd-reader1')}:A3", f"reply:{tag(SECRET, 'd-reader1')}:{SUMMARY_ITEM}"])
+    assert sorted(report["created"]) == sorted([f"reply:{KTAG}:A1", f"reply:{KTAG}:A3", f"reply:{KTAG}:{SUMMARY_ITEM}"])
     tops = {read_marker(c["body"])["i"]: c for c in gh.tops(d)}
     (r1,) = gh.replies(tops["A1"]["id"])
     assert r1["body"].startswith("**Ana** (via annoquest)") and "I agree" in r1["body"]
@@ -171,7 +172,7 @@ def test_a_second_submit_updates_changed_replies_deletes_withdrawn_ones_and_leav
     target.publish(job({"A1": ans("first"), "A2": ans("keep"), "A3": ans("drop me")}), journal=journal)
     writes = len(gh.writes)
     report = target.publish(job({"A1": ans("second", rev=1), "A2": ans("keep")}), journal=journal)
-    assert report["updated"] == [f"reply:{tag(SECRET, 'd-reader1')}:A1"] and report["deleted"] == ["A3"] and not report["created"]
+    assert report["updated"] == [f"reply:{KTAG}:A1"] and report["deleted"] == ["A3"] and not report["created"]
     assert len(gh.writes) == writes + 2
     live = [c["body"] for c in gh.comments.values() if not c["deleted"] and c["parent"]]
     assert any("second" in b for b in live) and not any("drop me" in b for b in live)
@@ -189,7 +190,7 @@ def test_two_readers_get_their_own_replies(gh, target, journal):
 def test_a_reply_edited_or_deleted_on_github_is_left_alone(gh, target, journal):
     target.setup(request(), journal=journal)
     target.publish(job({"A1": ans("one"), "A2": ans("two")}), journal=journal)
-    k = tag(SECRET, "d-reader1")
+    k = tag(SECRET, "reader", RID, "d-reader1")
     st = journal.state()
     gh.by_human(st[f"reply:{k}:A1"]["node"], body="moderated by the owner")
     gh.by_human(st[f"reply:{k}:A2"]["node"], delete=True)
@@ -213,7 +214,7 @@ def test_a_refused_write_is_recorded_and_the_rest_goes_on(gh, target, journal):
     target.setup(request(), journal=journal)
     gh.fail = [("AddComment", "fail")]
     report = target.publish(job({"A1": ans("refused"), "A2": ans("fine")}), journal=journal)
-    assert report["failed"] == ["A1"] and len(report["created"]) == 1
+    assert report["failed"] == ["A1"] and "refused" in report["errors"]["A1"] and len(report["created"]) == 1
     # Submitting again retries the failed one, after looking for it.
     report = target.publish(job({"A1": ans("refused"), "A2": ans("fine")}), journal=journal)
     assert len(report["created"]) == 1 and not report["failed"]
@@ -224,14 +225,16 @@ def test_a_rate_limit_holds_every_writer_then_goes_on(gh, target, journal, tmp_p
     gh.fail = [("AddComment", "rate")]
     report = target.publish(job({"A1": ans("after a wait")}), journal=journal)
     assert len(report["created"]) == 1
-    assert target.pacer._wait() >= 0  # the hold is recorded in the shared file
+    import json as _json
+
+    assert _json.loads((tmp_path / "pace.json").read_text())["hold"] > 0  # every writer was held
 
 
 def test_too_long_an_answer_is_refused_before_anything_is_written(gh, target, journal):
     target.setup(request(), journal=journal)
     n = len(gh.writes)
     with pytest.raises(ValueError):
-        target.publish(job({"A1": ans("x" * 20_001)}), journal=journal)
+        target.publish(job({"A1": ans("<" * 16_000)}), journal=journal)  # short as typed, too long once escaped
     assert len(gh.writes) == n
 
 
@@ -250,7 +253,8 @@ def test_reader_text_cannot_mention_reference_embed_or_forge_a_marker(gh, target
     target.publish(job({"A1": ans(f"hi @octocat see o/r#12 ![x](http://track.test/p.png)\n{forged}")}), journal=journal)
     (reply,) = [c for c in gh.comments.values() if c["parent"] and "hi" in c["body"]]
     body = reply["body"]
-    assert "@octocat" not in body and "#12" not in body and "![" not in body and "<!--" not in body.splitlines()[2]
+    text = "\n".join(body.splitlines()[2:-1])  # the reader's text, between the attribution line and the marker
+    assert "@octocat" not in text and "#12" not in text and "![" not in text and "<!--" not in text
     assert read_marker(body)["i"] == "A1"  # only the template's own last line counts
 
 
@@ -268,7 +272,8 @@ def test_the_pacer_keeps_to_its_budget(tmp_path):
 
 def test_the_live_check_passes_against_a_faithful_api(gh, target):
     out = target.check()
-    assert out == {"passed": True, "updates_own_comment": True, "keeps_marker": True, "body_round_trips": True, "visibility": "PRIVATE"}
+    assert out["passed"] and out["repo"] == "o/r" and out["visibility"] == "PRIVATE"
+    assert {k for k, v in out.items() if v is True} >= {"authored_by_us", "bodies_round_trip", "keeps_marker", "updates_own_comment", "deletes_own_reply"}
     assert all(d["deleted"] for d in gh.discussions.values())
 
 
@@ -280,13 +285,13 @@ def test_setup_needs_a_passed_check_and_binds_a_request_to_one_target_for_good(g
 
     with pytest.raises(NotReady, match="live check"):
         setup_request(tmp_path, request(), "gh", target)
-    record_check(tmp_path, "gh", {"passed": False})
+    record_check(tmp_path, "gh", {"passed": False, "repo": "o/r"})
     with pytest.raises(NotReady):
         setup_request(tmp_path, request(), "gh", target)
     record_check(tmp_path, "gh", target.check())
     setup_request(tmp_path, request(), "gh", target)
     assert binding(tmp_path, RID) == "gh"
-    record_check(tmp_path, "other", {"passed": True})
+    record_check(tmp_path, "other", {"passed": True, "repo": "o/r"})
     with pytest.raises(NotReady, match="bound to target 'gh'"):
         setup_request(tmp_path, request(), "other", target)
 
@@ -380,5 +385,133 @@ def test_app_token_signs_a_jwt_finds_the_installation_and_reuses_the_token(monke
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     token = app_token("annoquest", pem, "o/r")
+    assert hasattr(token, "invalidate")
     assert token() == "ghs_x" and token() == "ghs_x"
     assert [m for m, _ in seen] == ["GET", "GET", "POST"]  # the second call reuses the token
+
+
+# ---- what the code review found -------------------------------------------
+
+
+def test_a_new_title_does_not_lose_the_discussion(gh, target, journal):
+    target.setup(request(title="First title"), journal=journal)
+    report = target.setup(request(title="A new title"), journal=journal)
+    assert report["discussion"] and not report["flagged"] and not report["failed"]
+    assert Journal(journal.root).state()["discussion"]["op"] == "done"
+    assert target.publish(job({"A1": ans("still works")}), journal=journal)["created"]
+
+
+def test_a_node_of_another_type_is_an_error_never_gone(gh, target, journal):
+    from annoquest_server.publish import GitHubError
+
+    d = target.setup(request(), journal=journal)["discussion"]
+    with pytest.raises(GitHubError):
+        target._comment(d)
+
+
+def test_a_crash_after_an_update_does_not_flag_our_own_comment(gh, target, journal):
+    from annoquest_server.publish import M_UPDATE_COMMENT, reply_body
+
+    target.setup(request(), journal=journal)
+    target.publish(job({"A1": ans("first")}), journal=journal)
+    s = journal.state()[f"reply:{KTAG}:A1"]
+    new = reply_body("Ana", "second", rtag=tag(SECRET, "request", RID), item="A1", ktag=KTAG)
+    from annoquest_server.publish import _hash
+
+    journal.append({"op": "intent", "key": f"reply:{KTAG}:A1", "node": s["node"], "hash": _hash(new)})
+    gh(None, M_UPDATE_COMMENT, {"id": s["node"], "body": new})  # the update happened; the process died before "done"
+    report = target.publish(job({"A1": ans("second")}), journal=journal)
+    assert not report["flagged"] and journal.state()[f"reply:{KTAG}:A1"]["op"] == "done"
+
+
+def test_a_failed_update_keeps_the_node_so_a_later_withdrawal_still_deletes(gh, target, journal):
+    target.setup(request(), journal=journal)
+    target.publish(job({"A1": ans("first")}), journal=journal)
+    gh.fail = [("UpdateComment", "fail")]
+    assert target.publish(job({"A1": ans("second")}), journal=journal)["failed"] == ["A1"]
+    assert journal.state()[f"reply:{KTAG}:A1"]["node"]
+    report = target.publish(job({}), journal=journal)
+    assert report["deleted"] == ["A1"] and not gh.replies(journal.state()["note:A1"]["node"])
+
+
+def test_answer_keys_are_untrusted(gh, target, journal):
+    target.setup(request(), journal=journal)
+    report = target.publish(job({SUMMARY_ITEM: ans("x"), "nope": ans("y"), "A1": "not a dict", "A2": ans("ok")}), journal=journal)
+    assert report["created"] == [f"reply:{KTAG}:A2"] and not report["failed"]
+    with pytest.raises(ValueError):
+        target.setup(request(note(SUMMARY_ITEM, "clash")), journal=Journal(journal.root.parent / "other"))
+
+
+def test_duplicates_of_our_own_comment_are_deleted_keeping_the_journals(gh, target, journal):
+    report = target.setup(request(), journal=journal)
+    d = report["discussion"]
+    a1 = journal.state()["note:A1"]["node"]
+    dup = gh._AddComment({"discussion": d, "body": gh.comments[a1]["body"], "replyTo": None})["addDiscussionComment"]["comment"]["id"]
+    report = target.setup(request(), journal=journal)
+    assert report["deduped"] == ["note:A1"] and gh.comments[dup]["deleted"] and not gh.comments[a1]["deleted"]
+
+
+def test_a_refused_token_is_minted_again_once(gh, journal, tmp_path):
+    minted = []
+
+    class Token:
+        def __call__(self):
+            return f"t{len(minted)}"
+
+        def invalidate(self):
+            minted.append(1)
+
+    t = GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=Token(), graphql=gh, sleep=lambda s: None)
+    gh.fail = [("Repo", "auth")]
+    t.setup(request(), journal=journal)
+    assert minted == [1]
+
+
+def test_a_rate_limited_read_waits(gh, journal):
+    slept = []
+    t = GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=gh, sleep=slept.append)
+    gh.fail = [("Repo", "rate")]
+    t.setup(request(), journal=journal)
+    assert slept and slept[0] >= 1.0
+
+
+def test_replies_and_comments_are_read_past_the_first_page(journal, tmp_path):
+    gh = FakeGitHub(page=2)
+    t = GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=gh, sleep=lambda s: None)
+    t.setup(request(), journal=journal)
+    readers = [f"d-r{i}" for i in range(5)]
+    for r in readers:
+        t.publish(PublishJob(request=request(), answers={"A1": ans(f"from {r}")}, reader=r, display_name=r), journal=journal)
+    j2 = Journal(tmp_path / "fresh")  # a journal that lost everything: every node must be found by listing
+    t.setup(request(), journal=j2)
+    t.publish(PublishJob(request=request(), answers={"A1": ans("from d-r4")}, reader="d-r4", display_name="d-r4"), journal=j2)
+    assert len(gh.writes) == 1 + 4 + 5 and len(t._comments(journal.state()["discussion"]["node"])[1]["replies"]) == 5
+
+
+def test_more_ways_to_reach_people_or_hide_text_are_defused():
+    from annoquest_server.publish import safe_text
+
+    t = safe_text("see GH-12 and https://github.com/o/r/issues/3 \u202eevil")
+    assert "GH-12" not in t and "github.com" not in t and "\u202e" not in t
+    assert display_name("ana@example.org") == "A reader"
+    assert display_name("A > B") == "A &gt; B"
+
+
+def test_the_pacer_tolerates_a_corrupt_file_and_shares_the_minute(tmp_path):
+    p = tmp_path / "pace.json"
+    p.write_text("{not json")
+    now = [0.0]
+    pacer = Pacer(p, per_minute=4, gap=0, share=0.5, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    pacer.acquire("a")
+    pacer.acquire("a")
+    pacer.acquire("b")
+    assert now[0] == 0.0
+    pacer.acquire("a")  # "a" has used its half of the minute
+    assert now[0] >= 60.0
+
+
+def test_a_check_counts_only_for_the_repository_it_ran_on(tmp_path):
+    from annoquest_server.publish import check_passed, record_check
+
+    record_check(tmp_path, "gh", {"passed": True, "repo": "o/r"})
+    assert check_passed(tmp_path, "gh", "o/r") and not check_passed(tmp_path, "gh", "o/other")

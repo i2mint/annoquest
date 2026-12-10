@@ -17,10 +17,11 @@ from annoquest_server.publish import GitHubError
 
 
 class FakeGitHub:
-    def __init__(self, *, visibility: str = "PRIVATE", categories=("General", "Annotations"), actor: str = "annoquest[bot]"):
+    def __init__(self, *, visibility: str = "PRIVATE", categories=("General", "Annotations"), actor: str = "annoquest[bot]", page: int = 100):
         self.visibility = visibility
         self.categories = {f"CAT_{n}": n for n in categories}
         self.actor = actor
+        self.page = page  # page size for comments and replies (small, to test pagination)
         self.discussions: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
         self.fail: list[tuple[str, str]] = []
@@ -30,7 +31,7 @@ class FakeGitHub:
     # what the tests read
     @property
     def writes(self) -> list[str]:
-        return [c for c in self.calls if c[0].isupper() and c not in ("Repo", "Discussions", "Comments", "Comment")]
+        return [c for c in self.calls if c not in ("Repo", "Discussions", "Comments", "Comment", "Replies")]
 
     def tops(self, discussion: str) -> list[dict]:
         return [c for c in self.comments.values() if c["discussion"] == discussion and c["parent"] is None and not c["deleted"]]
@@ -57,6 +58,8 @@ class FakeGitHub:
                 raise GitHubError("rate", "secondary rate limit", wait=1.0)
             if mode == "fail":
                 raise GitHubError("fail", "UNPROCESSABLE: refused")
+            if mode == "auth":
+                raise GitHubError("auth", "Bad credentials")
         out = getattr(self, f"_{op}")(variables)
         if mode == "ambiguous":
             raise GitHubError("retry", "timeout", ambiguous=True)
@@ -73,16 +76,27 @@ class FakeGitHub:
 
     def _Discussions(self, v):
         ds = [d for d in self.discussions.values() if d["category"] == v["category"] and not d["deleted"]][::-1][:50]
-        return {"repository": {"discussions": {"nodes": [{"id": d["id"], "url": d["url"], "body": d["body"], "viewerDidAuthor": d["author"] == self.actor} for d in ds]}}}
+        return {"repository": {"discussions": {"nodes": [{"id": d["id"], "url": d["url"], "body": d["body"], "viewerDidAuthor": d["author"] == self.actor, "comments": {"totalCount": len(self.tops(d["id"]))}} for d in ds]}}}
+
+    def _paged(self, items, after):
+        start = int(after or 0)
+        chunk = items[start : start + self.page]
+        more = start + self.page < len(items)
+        return {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page) if more else None}, "nodes": chunk}
 
     def _Comments(self, v):
-        tops = self.tops(v["id"])
-        nodes = [{**self._view(c), "replies": {"nodes": [self._view(r) for r in self.replies(c["id"])]}} for c in tops]
-        return {"node": {"comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}
+        tops = self._paged(self.tops(v["id"]), v.get("after"))
+        tops["nodes"] = [{**self._view(c), "replies": self._paged([self._view(r) for r in self.replies(c["id"])], None)} for c in tops["nodes"]]
+        return {"node": {"comments": tops}}
+
+    def _Replies(self, v):
+        return {"node": {"replies": self._paged([self._view(r) for r in self.replies(v["id"])], v.get("after"))}}
 
     def _Comment(self, v):
+        if v["id"] in self.discussions:
+            return {"node": {}}  # GitHub: a node of another type matches no fragment
         c = self.comments.get(v["id"])
-        return {"node": None if not c or c["deleted"] else {"id": c["id"], "body": c["body"], "isMinimized": c["minimized"]}}
+        return {"node": None if not c or c["deleted"] else self._view(c)}
 
     def _CreateDiscussion(self, v):
         assert v["category"] in self.categories
@@ -112,7 +126,12 @@ class FakeGitHub:
         return {"updateDiscussionComment": {"comment": {"id": c["id"]}}}
 
     def _DeleteComment(self, v):
-        self.comments[v["id"]]["deleted"] = True
+        c = self.comments.get(v["id"])
+        if not c or c["deleted"]:
+            raise GitHubError("fail", "NOT_FOUND: Could not resolve to a node")
+        if c["author"] != self.actor:
+            raise GitHubError("fail", "FORBIDDEN")
+        c["deleted"] = True
         return {"deleteDiscussionComment": {"comment": {"id": v["id"]}}}
 
     def _DeleteDiscussion(self, v):

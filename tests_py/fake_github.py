@@ -31,7 +31,7 @@ class FakeGitHub:
     # what the tests read
     @property
     def writes(self) -> list[str]:
-        return [c for c in self.calls if c not in ("Repo", "Discussions", "Comments", "Comment", "Replies")]
+        return [c for c in self.calls if c not in ("Repo", "Discussions", "Discussion", "Comments", "Comment", "Replies")]
 
     def tops(self, discussion: str) -> list[dict]:
         return [c for c in self.comments.values() if c["discussion"] == discussion and c["parent"] is None and not c["deleted"]]
@@ -75,8 +75,15 @@ class FakeGitHub:
         return {"repository": {"id": "REPO_1", "visibility": self.visibility, "discussionCategories": {"nodes": [{"id": k, "name": n} for k, n in self.categories.items()]}}}
 
     def _Discussions(self, v):
-        ds = [d for d in self.discussions.values() if d["category"] == v["category"] and not d["deleted"]][::-1][:50]
-        return {"repository": {"discussions": {"nodes": [{"id": d["id"], "url": d["url"], "body": d["body"], "viewerDidAuthor": d["author"] == self.actor, "comments": {"totalCount": len(self.tops(d["id"]))}} for d in ds]}}}
+        ds = [d for d in self.discussions.values() if d["category"] == v["category"] and not d["deleted"]]  # oldest first
+        page = self._paged([{"id": d["id"], "url": d["url"], "body": d["body"], "viewerDidAuthor": d["author"] == self.actor, "comments": {"totalCount": len(self.tops(d["id"]))}} for d in ds], v.get("after"))
+        return {"repository": {"discussions": page}}
+
+    def _Discussion(self, v):
+        d = self.discussions.get(v["id"])
+        if v["id"] in self.comments:
+            return {"node": {}}
+        return {"node": None if not d or d["deleted"] else {"id": d["id"]}}
 
     def _paged(self, items, after):
         start = int(after or 0)

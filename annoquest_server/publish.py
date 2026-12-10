@@ -50,6 +50,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -138,6 +139,8 @@ def http_graphql(token: str, query: str, variables: dict, *, url: str = GITHUB_G
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         raise GitHubError("retry", f"network: {e}", ambiguous=mutation) from e
     errors = body.get("errors") or []
+    if errors and not mutation and body.get("data") is not None and all(x.get("type") == "NOT_FOUND" for x in errors):
+        return body["data"]  # a query for an id that is gone: GitHub answers null *and* NOT_FOUND
     if errors:
         # A secondary rate limit can come back as HTTP 200 with the error in `errors`.
         msg = "; ".join(str(x.get("message", x)) for x in errors)[:500]
@@ -184,7 +187,10 @@ class AppToken:
         if self._app_id is None:
             self._app_id = int(self._rest("GET", f"/apps/{self._app}", None)["id"])
         now = int(time.time())
-        return self._jwt.encode({"iat": now - 60, "exp": now + 540, "iss": str(self._app_id)}, self._pem, algorithm="RS256")
+        try:
+            return self._jwt.encode({"iat": now - 60, "exp": now + 540, "iss": str(self._app_id)}, self._pem, algorithm="RS256")
+        except Exception as e:  # a malformed key: PyJWT and cryptography raise their own types
+            raise GitHubError("fail", f"signing the App's token with its private key: {e}") from e
 
     def invalidate(self) -> None:
         """Forget the current token (it was refused): the next call mints a new one."""
@@ -316,6 +322,9 @@ class Pacer:
                 waits.append(last_min[0][0] + 60 - now)
             if key is not None and len(mine) >= max(1, int(self.per_minute * self.share)):
                 waits.append(mine[0][0] + 60 - now)
+            mine_hour = [w for w in writes if key is not None and w[1] == key]
+            if key is not None and len(mine_hour) >= max(1, int(self.per_hour * self.share)):
+                waits.append(mine_hour[0][0] + 3600 - now)
             if len(writes) >= self.per_hour:
                 waits.append(writes[0][0] + 3600 - now)
             wait = max(waits)
@@ -324,10 +333,15 @@ class Pacer:
             self._save({"writes": writes, "hold": s.get("hold", 0.0)})
             return max(0.0, wait)
 
-    def acquire(self, key: str | None = None) -> None:
-        """Wait for a write slot (for `key`, a request id), then take it."""
+    def acquire(self, key: str | None = None, *, max_wait: float | None = None) -> None:
+        """Wait for a write slot (for `key`, a request id), then take it. A wait longer than
+        `max_wait` raises a ``retry`` `GitHubError`: the job stops, to be resumed later."""
+        waited = 0.0
         while (wait := self._wait(key)) > 0:
+            if max_wait is not None and waited + wait > max_wait:
+                raise GitHubError("retry", f"the write budget is spent for {wait:.0f}s: stopping, to resume later")
             self.sleep(wait)
+            waited += wait
 
     def held(self) -> float:
         """Seconds left on the current hold (0 when none)."""
@@ -380,7 +394,7 @@ def _visible(text: str, *, keep: str = "\n\t") -> str:
 def safe_text(text: str) -> str:
     """A reader's text as Markdown that renders as written but cannot act: no HTML, no mentions,
     no references or links to GitHub items, no images."""
-    t = _visible(str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
+    t = _visible(str(text or "").replace("\r\n", "\n").replace("\r", "\n"), keep="\n\t\u200d")
     t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     t = re.sub(r"@(?=[A-Za-z0-9])", "@" + _ZW, t)
     t = re.sub(r"#(?=\d)", "#" + _ZW, t)
@@ -395,9 +409,8 @@ _EMAILISH = re.compile(r"\S+@\S+\.\S+")
 
 def display_name(name: str | None) -> str:
     """A name as one escaped line of plain text, at most `NAME_MAX` characters; never an email address."""
-    n = " ".join(_visible(str(name or ""), keep="").split())[:NAME_MAX]
-    if not n or _EMAILISH.search(n):
-        n = "A reader"
+    n = " ".join(_visible(str(name or ""), keep="\u200d").split())
+    n = "A reader" if not n or _EMAILISH.search(n) else n[:NAME_MAX]
     n = re.sub(r"([\\`*_{}\[\]()#+\-.!|~])", r"\\\1", n)
     return safe_text(n)
 
@@ -473,15 +486,21 @@ class Target(Protocol):
     def publish(self, job: PublishJob, *, journal: Journal) -> dict: ...
 
 
+_PACE_KEY: ContextVar[str | None] = ContextVar("annoquest_pace_key", default=None)
+"""The request a write is paced for: per call context, so one target may serve several threads."""
+
 _NODE = "id body viewerDidAuthor isMinimized"
 Q_REPO = """query Repo($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { id visibility discussionCategories(first: 50) { nodes { id name } } }
 }"""
-Q_DISCUSSIONS = """query Discussions($owner: String!, $name: String!, $category: ID!) {
+Q_DISCUSSIONS = """query Discussions($owner: String!, $name: String!, $category: ID!, $after: String) {
   repository(owner: $owner, name: $name) {
-    discussions(first: 50, categoryId: $category, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { id url body viewerDidAuthor comments { totalCount } } }
+    discussions(first: 50, after: $after, categoryId: $category, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor } nodes { id url body viewerDidAuthor comments { totalCount } }
+    }
   }
 }"""
+Q_DISCUSSION = """query Discussion($id: ID!) { node(id: $id) { ... on Discussion { id } } }"""
 Q_COMMENTS = f"""query Comments($id: ID!, $after: String) {{
   node(id: $id) {{ ... on Discussion {{ comments(first: 100, after: $after) {{
     pageInfo {{ hasNextPage endCursor }}
@@ -529,7 +548,8 @@ class GitHubDiscussionTarget:
     attempts: int = 5
     sleep: Callable[[float], None] = time.sleep
     _repo: dict | None = field(default=None, init=False, repr=False)
-    _key: str | None = field(default=None, init=False, repr=False)
+    #: The longest a write waits for the pacer before the job stops (to resume later); None waits.
+    max_wait: float | None = None
 
     # ---- calls ----
     def _call(self, query: str, variables: dict, *, write: bool = False) -> dict:
@@ -537,7 +557,7 @@ class GitHubDiscussionTarget:
         refreshed = False
         for attempt in range(self.attempts):
             if write and self.pacer:
-                self.pacer.acquire(self._key)
+                self.pacer.acquire(_PACE_KEY.get(), max_wait=self.max_wait)
             try:
                 return self.graphql(self.token(), query, variables)
             except GitHubError as e:
@@ -547,6 +567,8 @@ class GitHubDiscussionTarget:
                     continue
                 if e.kind == "rate":
                     if e.wait > MAX_HOLD:
+                        if self.pacer:
+                            self.pacer.hold(e.wait)
                         raise GitHubError("retry", f"rate limited for {e.wait:.0f}s: stopping, to resume later") from e
                     if self.pacer:
                         self.pacer.hold(e.wait)
@@ -571,9 +593,30 @@ class GitHubDiscussionTarget:
         return self._repo
 
     def _discussions(self) -> list[dict]:
-        """The category's 50 newest discussions, oldest first."""
+        """Every discussion of the category, oldest first."""
         info = self._info()
-        return self._call(Q_DISCUSSIONS, {"owner": info["owner"], "name": info["name"], "category": info["category"]})["repository"]["discussions"]["nodes"][::-1]
+        out, after = [], None
+        while True:
+            d = self._call(Q_DISCUSSIONS, {"owner": info["owner"], "name": info["name"], "category": info["category"], "after": after})["repository"]["discussions"]
+            out += d["nodes"]
+            if not d["pageInfo"]["hasNextPage"]:
+                return out
+            after = d["pageInfo"]["endCursor"]
+
+    def _live_discussion(self, journal: Journal, state: dict) -> str:
+        """The journal's Discussion, checked on GitHub; one deleted there is journalled as gone."""
+        s = state.get("discussion") or {}
+        if s.get("op") == "gone":
+            raise NotReady("the Discussion was deleted on GitHub: run publish-setup with --recreate to make a new one")
+        if not s.get("node"):
+            raise NotReady("not set up: run publish-setup first")
+        n = self._call(Q_DISCUSSION, {"id": s["node"]}).get("node")
+        if n is None:
+            journal.append({"op": "gone", "key": "discussion", "node": s["node"], "why": "deleted on GitHub"}, state)
+            raise NotReady("the Discussion was deleted on GitHub: run publish-setup with --recreate to make a new one")
+        if "id" not in n:
+            raise GitHubError("fail", f"{s['node']} is not a discussion")
+        return s["node"]
 
     def _replies_after(self, comment: str, after: str | None) -> list[dict]:
         out = []
@@ -621,6 +664,7 @@ class GitHubDiscussionTarget:
         h = _hash(body)
         s = state.get(key)
         if s and s["op"] == "gone":
+            report["flagged"].append(key)
             return None  # deleted on GitHub: never recreated without the owner
         if s and s["op"] == "flagged":
             report["flagged"].append(key)
@@ -631,7 +675,12 @@ class GitHubDiscussionTarget:
         if not s or (not s["node"] and s["op"] in ("intent", "failed")):
             found = find(bool(s))  # look before creating (afresh when a create's result is unknown)
             if found:
-                journal.append({"op": "done", "key": key, "node": found["id"], "hash": _hash(found["body"])}, state)
+                seen = _hash(found["body"])
+                if s is None and seen != h:  # ours, but the journal never saw this body: maybe moderated, so leave it
+                    journal.append({"op": "flagged", "key": key, "node": found["id"], "why": "found with a body this journal never wrote"}, state)
+                    report["flagged"].append(key)
+                    return found["id"]
+                journal.append({"op": "done", "key": key, "node": found["id"], "hash": seen}, state)
                 s = state[key]
         if s and s["node"]:
             if not editable or (s["hash"] == h and not s["pending"]):
@@ -675,7 +724,8 @@ class GitHubDiscussionTarget:
         return node
 
     def _dedupe(self, journal: Journal, state: dict, nodes: list[dict], key_of: Callable[[dict], str | None], delete: str, report: dict) -> None:
-        """Delete the target's own duplicates of a marker: keep the journal's node, else the oldest."""
+        """Delete the target's own duplicates of a marker: keep the journal's node, else the oldest with
+        replies, else the oldest; never delete one with replies. A failed delete is reported, never raised."""
         groups: dict[str, list[dict]] = {}
         for n in nodes:
             k = key_of(n) if self.ours(n) else None
@@ -686,17 +736,19 @@ class GitHubDiscussionTarget:
             ids = [n["id"] for n in ns]
             if s.get("op") in ("deleted", "gone") or (s.get("node") and s["node"] not in ids):
                 continue  # the journal says there is none, or holds a node not listed: leave it to the owner
-            keep = s.get("node") or ids[0]
+            busy = [n["id"] for n in ns if n.get("replies") or (n.get("comments") or {}).get("totalCount")]
+            keep = s.get("node") or (busy or ids)[0]
             for n in ns:
                 if n["id"] == keep:
                     continue
-                if n.get("replies") or (n.get("comments") or {}).get("totalCount"):
+                if n["id"] in busy:
                     report["flagged"].append(f"{k} (a duplicate with replies, kept)")
                     continue
-                self._call(delete, {"id": n["id"]}, write=True)
-                report.setdefault("deduped", []).append(k)
-            if not s.get("node"):
-                journal.append({"op": "done", "key": k, "node": keep, "hash": _hash(next(n["body"] for n in ns if n["id"] == keep))}, state)
+                try:
+                    self._call(delete, {"id": n["id"]}, write=True)
+                    report.setdefault("deduped", []).append(k)
+                except GitHubError as e:
+                    report["flagged"].append(f"{k} (a duplicate not deleted: {e})")
 
     # ---- the live check ----
     def check(self) -> dict:
@@ -704,7 +756,9 @@ class GitHubDiscussionTarget:
         with real template bodies; read them back (authorship, markers, exact bodies); update a
         reply; delete it; delete the discussion."""
         info = self._info()
-        self._key = "check"
+        if info["visibility"] != "PRIVATE" and not self.allow_public:
+            raise NotReady(f"{self.repo} is {info['visibility'].lower()}: this target is not configured for a public repository (allow_public)")
+        _PACE_KEY.set("check")
         mk = tag(self.secret, "check", secrets.token_hex(4))
         tricky = 'A "quote" & <tag> @someone #1 GH-2 github.com/o/r/issues/1 ![i](x) \\ é \u202e'
         top_body = note_body({"id": "C1", "prompt": tricky, "target": {"quote": {"exact": "a passage"}}}, mk)
@@ -725,6 +779,7 @@ class GitHubDiscussionTarget:
                 d_id = found[0]["id"]
             top = self._call(M_ADD_COMMENT, {"discussion": d_id, "body": top_body, "replyTo": None}, write=True)["addDiscussionComment"]["comment"]["id"]
             rep = self._call(M_ADD_COMMENT, {"discussion": d_id, "body": reply1, "replyTo": top}, write=True)["addDiscussionComment"]["comment"]["id"]
+            ok["lists_discussions"] = any(n["id"] == d_id and self.ours(n) for n in self._discussions())
             listed = self._comments(d_id)
             t = next((n for n in listed if n["id"] == top), None)
             r = next((n for n in (t or {}).get("replies", []) if n["id"] == rep), None)
@@ -744,27 +799,40 @@ class GitHubDiscussionTarget:
         return {"passed": bool(ok) and all(v is True for v in ok.values()), **ok, "repo": self.repo, "visibility": info["visibility"]}
 
     # ---- setup ----
-    def setup(self, request: dict, *, journal: Journal) -> dict:
-        """Reconcile the Discussion with this revision of the request: idempotent, run by the owner."""
+    def setup(self, request: dict, *, journal: Journal, recreate: bool = False) -> dict:
+        """Reconcile the Discussion with this revision of the request: idempotent, run by the owner.
+
+        A Discussion deleted on GitHub is made again only with `recreate` (readers' replies are not reposted
+        until they submit again)."""
         info = self._info()
         if info["visibility"] != "PRIVATE" and not self.allow_public:
             raise NotReady(f"{self.repo} is {info['visibility'].lower()}: this target is not configured for a public repository (allow_public)")
         items = request.get("items") or []
         if any(i["id"] == SUMMARY_ITEM for i in items):
             raise ValueError(f"an item may not be called {SUMMARY_ITEM!r}")
-        self._key = request["id"]
+        _PACE_KEY.set(request["id"])
         rtag = tag(self.secret, "request", request["id"])
         report: dict = {"created": [], "updated": [], "flagged": [], "failed": [], "errors": {}}
+        notes = {SUMMARY_ITEM: summary_body(rtag), **{i["id"]: note_body(i, rtag) for i in items}}
+        too_long = sorted(k for k, b in notes.items() if len(b) > BODY_MAX)
+        if too_long:
+            raise ValueError(f"too long to post (over {BODY_MAX} characters once rendered): {', '.join(too_long)}")
         state = journal.state()
+        if recreate and (state.get("discussion") or {}).get("op") == "gone":
+            for key, s in list(state.items()):
+                if s["node"] or key == "discussion":
+                    journal.append({"op": "deleted", "key": key, "node": s["node"], "why": "the Discussion was recreated"}, state)
 
         def create_discussion() -> str:
             title = f"Notes: {_visible(str(request.get('title', '')), keep='')}"[:250]
             return self._call(M_CREATE_DISCUSSION, {"repo": info["id"], "category": info["category"], "title": title, "body": discussion_body(rtag)}, write=True)["createDiscussion"]["discussion"]["id"]
 
         find_discussion = lambda fresh: next(iter(self._matching(self._discussions(), {"r": rtag})), None)
+        if (state.get("discussion") or {}).get("node"):
+            self._live_discussion(journal, state)  # raises if it was deleted on GitHub
         discussion = self._ensure(journal, state, "discussion", discussion_body(rtag), create=create_discussion, find=find_discussion, report=report, editable=False)
         if not discussion:
-            raise NotReady("the Discussion was deleted on GitHub: nothing is recreated without the owner")
+            raise NotReady("the Discussion was deleted on GitHub: run publish-setup with --recreate to make a new one")
         self._dedupe(journal, state, self._discussions(), lambda n: "discussion" if read_marker(n.get("body", "")) == {"r": rtag} else None, M_DELETE_DISCUSSION, report)
         cache: dict = {}
 
@@ -795,9 +863,8 @@ class GitHubDiscussionTarget:
                 report["failed"].append(f"note:{item_id}")
                 report["errors"][f"note:{item_id}"] = str(e)
 
-        top(SUMMARY_ITEM, summary_body(rtag))  # first, so it is the Discussion's first comment
-        for item in items:
-            top(item["id"], note_body(item, rtag))
+        for item_id, body in notes.items():  # the summary first, so it is the Discussion's first comment
+            top(item_id, body)
         ids = {i["id"] for i in items}
         for key, s in list(state.items()):
             item_id = key.split(":", 1)[1] if key.startswith("note:") else None
@@ -817,10 +884,8 @@ class GitHubDiscussionTarget:
             s = state.get(key) or {}
             return s.get("node") if s.get("op") not in ("gone", "deleted") else None
 
-        discussion = live("discussion")
-        if not discussion:
-            raise NotReady("not set up: run publish-setup first")
-        self._key = job.request["id"]
+        _PACE_KEY.set(job.request["id"])
+        discussion = self._live_discussion(journal, state)
         rtag = tag(self.secret, "request", job.request["id"])
         ktag = tag(self.secret, "reader", job.request["id"], job.reader)
         report: dict = {"created": [], "updated": [], "flagged": [], "failed": [], "errors": {}, "deleted": []}
@@ -883,7 +948,11 @@ class GitHubDiscussionTarget:
             try:
                 self._call(M_DELETE_COMMENT, {"id": s["node"]}, write=True)
             except GitHubError as e:
-                if not (e.kind == "fail" and self._comment(s["node"]) is None):  # already gone: the withdrawal holds
+                try:
+                    gone = e.kind == "fail" and self._comment(s["node"]) is None  # already gone: the withdrawal holds
+                except GitHubError:
+                    gone = False
+                if not gone:
                     journal.append({"op": "failed", "key": key, "why": str(e)}, state)
                     failed(item_id, str(e))
                     continue
@@ -944,12 +1013,18 @@ def _check_dir(root: Path, target: str, repo: str) -> Path:
 
 
 def check_passed(root: Path, target: str, repo: str) -> bool:
-    """Whether this target's live check has passed for this repository (a changed repo needs a new check)."""
-    return any(json.loads(p.read_text()).get("passed") for p in _check_dir(root, target, repo).glob("*.json"))
+    """Whether this target's latest live check, for this repository, passed (a changed repo needs a new check)."""
+    checks = Journal(_check_dir(root, target, repo)).entries()
+    return bool(checks and checks[-1].get("passed"))
 
 
 def record_check(root: Path, target: str, result: dict) -> None:
     Journal(_check_dir(root, target, result.get("repo", ""))).append({"key": "check", "op": "done", **result})
+
+
+def journal_for(root: Path, request_id: str, target: str, repo: str) -> Journal:
+    """A request's journal for one target on one repository: node ids never leak from one to another."""
+    return Journal(publish_dir(root, request_id) / "journal" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', target)}-{hashlib.sha256(repo.encode('utf-8')).hexdigest()[:12]}")
 
 
 def binding(root: Path, request_id: str) -> str | None:
@@ -957,7 +1032,7 @@ def binding(root: Path, request_id: str) -> str | None:
     return json.loads(p.read_text())["target"] if p.is_file() else None
 
 
-def setup_request(root: Path, request: dict, target_name: str, target: Target) -> dict:
+def setup_request(root: Path, request: dict, target_name: str, target: Target, *, recreate: bool = False) -> dict:
     """The owner's `publish-setup`, under the request's lease: refuse another target, set up, then bind for good."""
     repo = getattr(target, "repo", "")
     if not check_passed(root, target_name, repo):
@@ -967,7 +1042,7 @@ def setup_request(root: Path, request: dict, target_name: str, target: Target) -
         bound = binding(root, request["id"])
         if bound not in (None, target_name):
             raise NotReady(f"request {request['id']} is bound to target {bound!r}, not {target_name!r}")
-        report = target.setup(request, journal=Journal(d / "journal"))
+        report = target.setup(request, journal=journal_for(root, request["id"], target_name, repo), recreate=recreate)
         if bound is None:
             _write_once(d / "binding.json", {"target": target_name, "at": _now()})
         return report

@@ -69,7 +69,7 @@ A request of pre-indexed notes can be copied to a GitHub Discussion: one comment
    python -m annoquest_server publish-setup <request id> --target notes --check
    ```
 
-   Run it again after each new revision of the request: it adds, rewords or marks removed notes, and never duplicates a comment. A request is bound to one target for good. A public repository is refused unless the target says `"allow_public": true`.
+   Run it again after each new revision of the request: it adds, rewords or marks removed notes, and never duplicates a comment. A request is bound to one target for good, once its first setup succeeds. A public repository is refused unless the target says `"allow_public": true`. If the Discussion is deleted on GitHub, publishing stops until you run it with `--recreate`.
 
 ## The owner page
 

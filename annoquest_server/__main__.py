@@ -3,7 +3,7 @@
     python -m annoquest_server link <url> [--reader ID] [--lang fr] [--group NAME] [--agent] [--viewer URL]   a content link for any page
     python -m annoquest_server put-request <request.json>                register a request (write-once)
     python -m annoquest_server events <request id>                       its event batches, as JSON (for `annoquest export`)
-    python -m annoquest_server publish-setup <request id> --target NAME [--check]   bind a request to a publish target and set up its Discussion
+    python -m annoquest_server publish-setup <request id> --target NAME [--check] [--recreate]   bind a request to a publish target and set up its Discussion
 
 The data directory is ``$ANNOQUEST_SERVER_DATA_DIR`` (else ``~/.local/share/annoquest/server``),
 the same one the app uses; ``--data-dir`` overrides it. Output is JSON, errors exit non-zero.
@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("request_id")
     ps.add_argument("--target", required=True, help="a target named in the data directory's targets.json")
     ps.add_argument("--check", action="store_true", help="first run the target's live check (creates and deletes a test Discussion)")
+    ps.add_argument("--recreate", action="store_true", help="make the Discussion again if it was deleted on GitHub")
     a = p.parse_args(argv)
     root = Path(a.data_dir) if a.data_dir else default_data_dir()
 
@@ -105,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not out["check"]["passed"]:
                     _out(out)  # what failed, and nothing set up
                     return 1
-            out["setup"] = setup_request(root, revs[-1]["request"], a.target, target)
+            out["setup"] = setup_request(root, revs[-1]["request"], a.target, target, recreate=a.recreate)
         except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
             p.error(str(e))
         _out(out)

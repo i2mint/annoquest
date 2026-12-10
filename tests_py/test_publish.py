@@ -37,7 +37,13 @@ def gh():
 
 @pytest.fixture
 def target(gh, tmp_path):
-    return GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=gh, sleep=lambda s: None, pacer=Pacer(tmp_path / "pace.json", sleep=lambda s: None, gap=0))
+    now = [1_000_000.0]  # a clock that sleeping moves on, so pacing never waits for real
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    pacer = Pacer(tmp_path / "pace.json", sleep=sleep, clock=lambda: now[0], gap=0)
+    return GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=gh, sleep=sleep, pacer=pacer)
 
 
 @pytest.fixture
@@ -515,3 +521,130 @@ def test_a_check_counts_only_for_the_repository_it_ran_on(tmp_path):
 
     record_check(tmp_path, "gh", {"passed": True, "repo": "o/r"})
     assert check_passed(tmp_path, "gh", "o/r") and not check_passed(tmp_path, "gh", "o/other")
+
+
+# ---- what the second review found -----------------------------------------
+
+
+def test_a_query_for_a_deleted_id_is_null_not_a_failure(monkeypatch):
+    import json
+    import urllib.request
+
+    from annoquest_server.publish import GitHubError, http_graphql
+
+    gone = {"data": {"node": None}, "errors": [{"type": "NOT_FOUND", "path": ["node"], "message": "Could not resolve to a node"}]}
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: _Resp(json.dumps(gone).encode()))
+    assert http_graphql("t", "query Q { node }", {}) == {"node": None}
+    with pytest.raises(GitHubError) as e:
+        http_graphql("t", "mutation M { x }", {})
+    assert e.value.kind == "fail"
+
+
+def test_a_request_never_reuses_another_targets_nodes(tmp_path):
+    from annoquest_server.publish import binding, record_check, setup_request
+
+    ga, gb = FakeGitHub(), FakeGitHub()
+    ta = GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=ga, sleep=lambda s: None)
+    tb = GitHubDiscussionTarget("o/other", "Annotations", secret=SECRET, token=lambda: "t", graphql=gb, sleep=lambda s: None)
+    record_check(tmp_path, "A", {"passed": True, "repo": "o/r"})
+    record_check(tmp_path, "B", {"passed": True, "repo": "o/other"})
+    ta.setup(request(), journal=Journal(tmp_path / "unused"))  # A's Discussion exists; the request is not bound
+    assert binding(tmp_path, RID) is None
+    report = setup_request(tmp_path, request(), "B", tb)
+    assert report["discussion"] in gb.discussions and binding(tmp_path, RID) == "B"
+
+
+def test_a_failed_setup_leaves_the_request_unbound(gh, target, tmp_path):
+    from annoquest_server.publish import binding, record_check, setup_request
+
+    record_check(tmp_path, "gh", {"passed": True, "repo": "o/r"})
+    with pytest.raises(ValueError):
+        setup_request(tmp_path, request(note("A1", "x" * 61_000)), "gh", target)
+    assert binding(tmp_path, RID) is None and gh.writes == []  # checked before anything was written
+
+
+def test_a_discussion_deleted_on_github_stops_everything_until_the_owner_recreates_it(gh, target, journal):
+    d = target.setup(request(), journal=journal)["discussion"]
+    target.publish(job({"A1": ans("hi")}), journal=journal)
+    gh.discussions[d]["deleted"] = True
+    with pytest.raises(NotReady):
+        target.setup(request(), journal=journal)
+    with pytest.raises(NotReady):
+        target.publish(job({"A1": ans("hi")}), journal=journal)
+    d2 = target.setup(request(), journal=journal, recreate=True)["discussion"]
+    assert d2 != d and len(gh.tops(d2)) == 4
+    assert target.publish(job({"A1": ans("hi")}), journal=journal)["created"] == [f"reply:{KTAG}:A1"]
+
+
+def test_a_duplicate_that_cannot_be_deleted_is_reported_not_raised(gh, target, journal):
+    d = target.setup(request(), journal=journal)["discussion"]
+    target.publish(job({"A1": ans("hi")}), journal=journal)
+    mine = gh.comments[journal.state()[f"reply:{KTAG}:A1"]["node"]]
+    gh._AddComment({"discussion": d, "body": mine["body"], "replyTo": mine["parent"]})
+    gh.fail = [("DeleteComment", "fail")]
+    report = target.publish(job({"A1": ans("hi")}), journal=journal)
+    assert any("not deleted" in f for f in report["flagged"])
+
+
+def test_a_lost_journal_does_not_undo_a_moderators_edit(gh, target, journal, tmp_path):
+    target.setup(request(), journal=journal)
+    n = journal.state()["note:A1"]["node"]
+    body = gh.comments[n]["body"].replace("First note", "First note (edited by a moderator)")
+    gh.comments[n]["body"] = body  # the bot's body, edited by an admin; the marker is still there
+    report = target.setup(request(), journal=Journal(tmp_path / "lost"))
+    assert "note:A1" in report["flagged"] and gh.comments[n]["body"] == body
+
+
+def test_after_a_lost_journal_the_duplicate_with_replies_is_kept(gh, target, journal, tmp_path):
+    d = target.setup(request(), journal=journal)["discussion"]
+    old = journal.state()["note:A1"]["node"]
+    new = gh._AddComment({"discussion": d, "body": gh.comments[old]["body"], "replyTo": None})["addDiscussionComment"]["comment"]["id"]
+    gh._AddComment({"discussion": d, "body": "a reply", "replyTo": new})
+    target.setup(request(), journal=Journal(tmp_path / "lost"))
+    assert gh.comments[old]["deleted"] and not gh.comments[new]["deleted"]
+
+
+def test_names_keep_emoji_and_never_show_a_long_email():
+    assert display_name("a" * 70 + "@example.org") == "A reader"
+    assert "‍" in display_name("Ana 👩‍💻")
+
+
+def test_the_check_refuses_a_public_repository_and_only_the_latest_result_counts(tmp_path):
+    from annoquest_server.publish import check_passed, record_check
+
+    t = GitHubDiscussionTarget("o/r", "Annotations", secret=SECRET, token=lambda: "t", graphql=FakeGitHub(visibility="PUBLIC"), sleep=lambda s: None)
+    with pytest.raises(NotReady):
+        t.check()
+    record_check(tmp_path, "gh", {"passed": True, "repo": "o/r"})
+    record_check(tmp_path, "gh", {"passed": False, "repo": "o/r"})
+    assert not check_passed(tmp_path, "gh", "o/r")
+
+
+def test_the_pacer_shares_the_hour_and_can_refuse_to_wait(tmp_path):
+    from annoquest_server.publish import GitHubError
+
+    now = [0.0]
+    pacer = Pacer(tmp_path / "pace.json", per_minute=100, per_hour=4, gap=0, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    pacer.acquire("a")
+    pacer.acquire("a")
+    with pytest.raises(GitHubError) as e:
+        pacer.acquire("a", max_wait=60)  # "a" has used its half of the hour
+    assert e.value.kind == "retry"
+    pacer.acquire("b")
+    assert now[0] == 0.0
+
+
+def test_markers_are_domain_separated():
+    import hashlib
+    import hmac
+
+    assert tag(SECRET, "request", RID) != hmac.new(SECRET, RID.encode(), hashlib.sha256).hexdigest()[:20]
+
+
+def test_a_malformed_app_key_is_a_github_error(monkeypatch):
+    pytest.importorskip("jwt")
+    from annoquest_server.publish import GitHubError, app_token
+
+    with pytest.raises(GitHubError) as e:
+        app_token(42, "not a key", "o/r")._bearer()
+    assert e.value.kind == "fail"

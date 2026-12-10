@@ -65,6 +65,8 @@ export interface PublishState {
   /** Items not copied, with a reason code (the copy is otherwise done). */
   problems?: Record<string, string>;
   submitted?: { n: number; at: string; name: string; answers: Record<string, Pick<Answer, 'value' | 'comment'>> };
+  /** The request names this (signed-in) reader: the name they type is not the one used. */
+  nameFixed?: boolean;
 }
 
 export type SubmitResult = { ok: true; state: PublishState } | { ok: false; status: number; message: string };

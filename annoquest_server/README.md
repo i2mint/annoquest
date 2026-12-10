@@ -81,13 +81,13 @@ The owner's controls, here or on the owner page (its Submit section):
 
 ```bash
 python -m annoquest_server publish-status <request id>            # each reader's submission and copy; flagged notes and replies
-python -m annoquest_server publish-approve <request id> <reader>  # public mode: a reader waits for this (per name; the owner page shows what they wrote)
+python -m annoquest_server publish-approve <request id> <reader> [--n N]  # public mode: a reader waits for this (per name; --n: the submission you read)
 python -m annoquest_server publish-stop <request id> [--resume]   # the stop switch: submissions are stored, nothing more is written
 python -m annoquest_server publish-reset <request id> note:A1     # a note changed or deleted on GitHub: the next write replaces it
 python -m annoquest_server publish-run [<request id>]             # copy what is pending now, in the foreground
 ```
 
-Limits: 12 submissions per reader an hour and 200 replies per submission (`publish_options` on `mk_app`), and one write budget for the whole server (20 a minute, 300 an hour). A run that GitHub stops is retried after a wait that doubles from a minute to an hour. `publish-setup` and `publish-reset` requeue the copies that failed or were partial (all of them after `--recreate`). Moving the repository or the App to another owner is in the ADR's [Transfer](../docs/adr/0001-publish-targets.md#transfer) section.
+Limits: 12 submissions per reader an hour and 200 replies per submission (`publish_options` on `mk_app`), and one write budget for the whole server (20 a minute, 300 an hour). A run that GitHub stops is retried after a wait that doubles from a minute to an hour. `publish-setup` and `publish-reset` make the copies that failed or were partial due again (all of them after `--recreate`). Moving the repository or the App to another owner is in the ADR's [Transfer](../docs/adr/0001-publish-targets.md#transfer) section.
 
 ## The owner page
 

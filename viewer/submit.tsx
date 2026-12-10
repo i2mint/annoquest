@@ -33,15 +33,21 @@ export function changesSince(current: Record<string, Answer> | undefined, sent: 
   return n;
 }
 
-/** Whether the name the reader gives now differs from the one last submitted (compared as the server keeps it:
- * one line, spaces collapsed; an email is never kept, so it never counts as a change). */
-export function nameChanged(current: string | undefined, sent: string | undefined): boolean {
-  const now = (current ?? '').replace(/\s+/g, ' ').trim();
-  return !!now && !now.includes('@') && now !== (sent ?? '').trim();
+/** The name as the server keeps it (`plain_name` in annoquest_server/publish.py): visible characters on
+ * one line, spaces collapsed, at most 60 characters, and never an email address ("A reader"). */
+export function plainName(name: string | undefined): string {
+  const n = (name ?? '').replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}]/gu, (c) => (c === '\u200d' ? c : '')).replace(/\s+/g, ' ').trim();
+  return !n || /\S+@\S+\.\S+/.test(n) ? 'A reader' : [...n].slice(0, 60).join('');
 }
 
-/** Whether the last copy left something to redo (failed, or done with problems): Submit asks for it again. */
-export const unfinished = (p: PublishState) => p.state === 'failed' || (p.state === 'done' && Object.keys(p.problems ?? {}).length > 0);
+/** Whether the name the reader gives now would be kept differently from the one last submitted. */
+export function nameChanged(current: string | undefined, sent: string | undefined): boolean {
+  return !!(current ?? '').trim() && plainName(current) !== (sent ?? '');
+}
+
+/** Whether the last copy left something a new try could redo (failed, or done with problems other than
+ * replies someone changed on GitHub): Submit then asks for it again. */
+export const unfinished = (p: PublishState) => p.state === 'failed' || (p.state === 'done' && Object.values(p.problems ?? {}).some((why) => why !== 'moderated'));
 
 /** The state line, in the reader's language; `details` lists the answers not copied, with why. */
 export function stateLine(p: PublishState, t: Messages): { text: string; tone: 'ok' | 'warn' | 'error' | 'info'; details: string[] } {
@@ -99,7 +105,7 @@ export function SubmitPanel({ sink, itemIds }: { sink: HttpSink | null; itemIds?
   }, [sink, publish?.state]);
 
   if (!sink || !publish) return null;
-  const renamed = !!publish.submitted && nameChanged(responses?.reader.name, publish.submitted.name);
+  const renamed = !!publish.submitted && !publish.nameFixed && nameChanged(responses?.reader.name, publish.submitted.name);
   const changes = publish.submitted ? changesSince(responses?.answers, publish.submitted.answers, itemIds) + (renamed ? 1 : 0) : null;
   // Nothing new to send, and nothing to redo: the button rests (after a failure it asks for the copy again).
   const nothingNew = publish.submitted !== undefined && changes === 0 && !unfinished(publish);

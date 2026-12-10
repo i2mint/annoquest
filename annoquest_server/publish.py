@@ -95,7 +95,12 @@ class GitHubError(Exception):
 
 
 #: The kinds of `GitHubError` that stop a publish to be resumed later, rather than fail an item.
+#: (A token refused twice in a row is not one of them: `_call` turns it into ``fail``.)
 RESUMABLE = ("retry", "rate", "auth")
+
+
+class Halted(Exception):
+    """The owner's stop switch, seen before a write: the run stops there, to resume when switched on again."""
 
 
 class NotReady(Exception):
@@ -517,7 +522,7 @@ _HALT: ContextVar[Callable[[], bool] | None] = ContextVar("annoquest_halt", defa
 
 @contextmanager
 def halting(should_stop: Callable[[], bool]) -> Iterator[None]:
-    """Within this block, a write first asks `should_stop()`; true raises a `retry` GitHubError (resumable)."""
+    """Within this block, a write first asks `should_stop()`; true raises `Halted`."""
     token = _HALT.set(should_stop)
     try:
         yield
@@ -594,11 +599,11 @@ class GitHubDiscussionTarget:
         for attempt in range(self.attempts):
             halt = _HALT.get()
             if write and halt and halt():
-                raise GitHubError("retry", "stopped by the owner: resumed when publishing is switched on again")
+                raise Halted("stopped by the owner")
             if write and self.pacer:
                 self.pacer.acquire(_PACE_KEY.get(), max_wait=self.max_wait)
             if write and halt and halt():  # the pacer may have waited: ask again just before writing
-                raise GitHubError("retry", "stopped by the owner: resumed when publishing is switched on again")
+                raise Halted("stopped by the owner")
             try:
                 return self.graphql(self.token(), query, variables)
             except GitHubError as e:
@@ -606,8 +611,10 @@ class GitHubDiscussionTarget:
                     refreshed = True
                     getattr(self.token, "invalidate", lambda: None)()
                     continue
+                if e.kind == "auth":  # a fresh token refused too: the App lost access, which waiting will not fix
+                    raise GitHubError("fail", f"the App's token is refused: {e}") from e
                 if e.kind == "rate":
-                    if e.wait > MAX_HOLD:
+                    if e.wait > MAX_HOLD or (self.max_wait is not None and e.wait > self.max_wait):
                         if self.pacer:
                             self.pacer.hold(e.wait)
                         raise GitHubError("retry", f"rate limited for {e.wait:.0f}s: stopping, to resume later") from e
@@ -796,6 +803,8 @@ class GitHubDiscussionTarget:
                     self._call(delete, {"id": n["id"]}, write=True)
                     report.setdefault("deduped", []).append(k)
                 except GitHubError as e:
+                    if e.kind in RESUMABLE:
+                        raise  # resumed later; the duplicate is found again then
                     report["flagged"].append(f"{k} (a duplicate not deleted: {e})")
 
     # ---- the live check ----
@@ -1026,7 +1035,9 @@ class GitHubDiscussionTarget:
                     raise  # resumed later: the journal's intent makes the retry safe
                 try:
                     gone = e.kind == "fail" and self._comment(s["node"]) is None  # already gone: the withdrawal holds
-                except GitHubError:
+                except GitHubError as e2:
+                    if e2.kind in RESUMABLE:
+                        raise
                     gone = False
                 if not gone:
                     journal.append({"op": "failed", "key": key, "why": str(e)}, state)
@@ -1035,10 +1046,10 @@ class GitHubDiscussionTarget:
             journal.append({"op": "deleted", "key": key, "node": s["node"]}, state)
             report["deleted"].append(item_id)
         # By item, for the reader: what was not copied, and why (the keys above are the journal's).
-        report["problems"] = {
-            **{k.split(" ")[0][len(prefix) :]: "changed or deleted on GitHub, so left as it is" for k in report["flagged"] if k.startswith(prefix)},
-            **report["errors"],
-        }
+        moderated = {k.split(" ")[0][len(prefix) :] for k in report["flagged"] if k.startswith(prefix)}
+        report["problems"] = {**{i: "changed or deleted on GitHub, so left as it is" for i in moderated}, **report["errors"]}
+        # Items someone changed or deleted on GitHub: submitting again cannot change them (the owner's reset can).
+        report["moderated"] = sorted(moderated - set(report["errors"]))
         return report
 
 
@@ -1142,7 +1153,19 @@ def setup_request(root: Path, request: dict, target_name: str, target: Target, *
             _write_once(d / "binding.json", {"target": target_name, "at": _now()})
         if current_place(root, request["id"]) != place:
             Journal(d / "places").append({"key": "place", "op": "done", "target": target_name, "place": place})
+        new_generation(root, request["id"], why="recreate" if recreate else "setup")
         return report
+
+
+def new_generation(root: Path, request_id: str, *, why: str) -> None:
+    """Mark that the target changed under the readers' copies (a setup, a recreate, a reset): a copy made
+    before it that failed or was partial is due again, and after a recreate every copy is."""
+    Journal(publish_dir(root, request_id) / "generations").append({"key": "generation", "op": "done", "why": why})
+
+
+def generations(root: Path, request_id: str) -> list[dict]:
+    """The request's generations, oldest first (see `new_generation`)."""
+    return Journal(publish_dir(root, request_id) / "generations").entries()
 
 
 def current_place(root: Path, request_id: str) -> str | None:

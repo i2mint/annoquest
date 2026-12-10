@@ -324,9 +324,9 @@ def test_the_owners_requeue_after_recreate_copies_every_reader_again(gh, world):
     approve(owner, data)
     (d,) = [k for k, v in gh.discussions.items() if not v["deleted"]]
     gh.discussions[d]["deleted"] = True
-    setup_request(data, request(), "gh", make_target(gh, data), recreate=True)
+    setup_request(data, request(), "gh", make_target(gh, data), recreate=True)  # a new generation
     service = Publishing(data, {"gh": lambda: make_target(gh, data)}, spawn=lambda fn: fn())
-    assert service.requeue(RID, why="publish-setup", every=True) == 1
+    assert service.resume_all() == 1  # the copy made before the recreate is due again
     live = [r for r in replies(gh) if not gh.discussions[r["discussion"]]["deleted"]]
     assert any("before" in r["body"] for r in live)
 
@@ -388,9 +388,9 @@ def test_the_stop_switch_stops_a_run_before_its_next_write(gh, world):
     service.run(RID, rk)
     assert len(gh.writes) == writes + 1  # one write, then the run stopped
     assert service.status(RID, rk)["state"] == "paused"
+    assert service._runs(RID, rk).entries()[-1]["op"] == "halted"  # the owner's stop: no backoff, no "GitHub" reason
     service.spawn = lambda fn: fn()
-    service.clock = lambda: time.time() + 3600
-    service.set_stopped(RID, False)  # resuming starts what is pending
+    service.set_stopped(RID, False)  # resuming starts what is pending, at once
     assert service.status(RID, rk)["state"] == "done"
 
 
@@ -435,3 +435,115 @@ def test_a_last_event_needs_the_device_it_was_sent_from(gh, world):
     reader, owner, data = world
     got = reader.post(f"/requests/{RID}/publish", json={"answers": {}, "lastEvent": "e1"})
     assert got.status_code == 400
+
+
+# ---- the second review's findings -----------------------------------------
+
+
+def test_a_setup_during_a_run_leaves_that_run_due_again(gh, world):
+    """A run records its generation when it starts: a setup that lands while it runs makes its
+    unfinished result due again (no race between publish-setup and a worker)."""
+    reader, owner, data = world
+    from annoquest_server.publish import new_generation
+
+    submit(reader, {"A1": ans("x")})
+    gh.fail = [("AddComment", "fail")]  # this copy ends done, with a problem
+    original = gh.__call__
+    bumped = []
+
+    def setup_lands_mid_run(token, query, variables):
+        if "AddComment" in query and not bumped:
+            bumped.append(1)
+            new_generation(data, RID, why="setup")  # the owner's publish-setup, while the worker writes
+        return original(token, query, variables)
+
+    target = make_target(setup_lands_mid_run, data)
+    service = Publishing(data, {"gh": lambda: target}, spawn=lambda fn: fn())
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    service.approve(RID, rk)
+    assert bumped and service.status(RID, rk)["state"] == "done"  # the second pass (the new generation) copied it
+    assert any(r["body"].startswith("**Ana**") and "x" in r["body"] for r in replies(gh))
+
+
+def test_identical_resubmits_count_against_the_hourly_limit(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("x")})
+    approve(owner, data)
+    gh.fail = [("UpdateComment", "fail")] * 50
+    assert submit(reader, {"A1": ans("y")}).json()["problems"]  # done with a problem: unfinished
+    codes = [submit(reader, {"A1": ans("y")}).status_code for _ in range(12)]
+    assert 429 in codes
+
+
+def test_approval_names_the_submission_the_owner_looked_at(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("harmless")}, name="Alice")
+    seen = owner.get(f"/requests/{RID}/publish").json()["readers"][0]
+    submit(reader, {"A1": ans("spam")}, name="Spammer")
+    got = owner.post(f"/requests/{RID}/publish", json={"action": "approve", "reader": seen["reader"], "n": seen["n"]})
+    assert got.status_code == 400 and "submitted again" in got.json()["detail"]
+    assert not replies(gh)
+
+
+def test_an_unexpected_error_stops_the_run_with_a_backoff(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("x")})
+
+    def broken(token, query, variables):
+        raise TypeError("'NoneType' object is not subscriptable")
+
+    service = Publishing(data, {"gh": lambda: make_target(broken, data)}, spawn=lambda fn: fn())
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    service.approve(RID, rk)
+    last = service._runs(RID, rk).entries()[-1]
+    assert last["op"] == "stopped" and last["reason"] == "server" and last["retryAt"] > time.time()
+    assert not service.due(RID, rk)
+
+
+def test_a_reply_changed_on_github_is_moderated_and_does_not_invite_a_resubmit(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("first")})
+    approve(owner, data)
+    (mine,) = [r for r in replies(gh) if "first" in r["body"]]
+    gh.by_human(mine["id"], body="edited by a moderator")
+    got = submit(reader, {"A1": ans("second")}).json()
+    assert got["state"] == "done" and got["problems"] == {"A1": "moderated"}
+    rk = reader_key(f"device:{DEVICE}", Store(data).salt)
+    assert not Publishing._unfinished(Publishing(data, {})._last_run(RID, rk, 2))
+
+
+def test_a_signed_in_reader_answers_only_their_items(gh, tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "targets.json").write_text(json.dumps({"gh": {"kind": "github-discussion", "repo": "o/r", "category": "Annotations", "app": "1"}}))
+    req = request(readers=[{"id": "ana", "email": "ana@example.org", "name": "Ana B"}, {"id": "bo", "email": "bo@example.org"}])
+    req["items"][1]["readers"] = ["bo"]
+    Store(data).put_request(req, by="owner")
+    target = make_target(gh, data)
+    record_check(data, "gh", {"passed": True, "repo": "o/r"})
+    setup_request(data, req, "gh", target)
+    app = TestClient(mk_app(api_prefix="", data_dir=data, viewer=tmp_path / "none.html", identity_header="X-User", targets={"gh": lambda: target}, publish_options=INLINE))
+    h = {"X-User": "ana@example.org"}
+    assert app.get(f"/requests/{RID}/publish/mine", headers=h).json()["nameFixed"] is True
+    app.post(f"/requests/{RID}/publish", headers=h, json={"answers": {"A1": ans("mine"), "A2": ans("not for me")}})
+    assert any("mine" in r["body"] for r in replies(gh)) and not any("not for me" in r["body"] for r in replies(gh))
+
+
+def test_a_token_refused_twice_fails_instead_of_retrying_forever(gh, world):
+    reader, owner, data = world
+    submit(reader, {"A1": ans("x")})
+    gh.fail = [("Discussion", "auth"), ("Discussion", "auth")]
+    approve(owner, data)
+    st = reader.get(f"/requests/{RID}/publish/mine?device={DEVICE}").json()
+    assert st["state"] == "failed" and st["why"] == "refused"
+
+
+def test_a_rate_limit_longer_than_a_workers_wait_stops_the_run(gh, tmp_path):
+    from annoquest_server.publish import GitHubError
+
+    target = make_target(gh, tmp_path)
+    target.max_wait = 0.5  # the fake's rate limit asks for 1 s
+    gh.fail = [("Repo", "rate")]
+    with pytest.raises(GitHubError) as e:
+        target.check()
+    assert e.value.kind == "retry"

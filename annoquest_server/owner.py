@@ -190,7 +190,10 @@ def mk_owner_app(
         who = (identity(req) if identity else None) or None
         try:
             if action == "approve":
-                await run_in_threadpool(lambda: publishing.approve(rid, str(data.get("reader") or ""), by=who))
+                n = data.get("n")
+                if n is not None and (not isinstance(n, int) or isinstance(n, bool)):
+                    return _err(400, "n is the submission number you looked at.")
+                await run_in_threadpool(lambda: publishing.approve(rid, str(data.get("reader") or ""), n=n, by=who))
             elif action in ("stop", "resume"):
                 await run_in_threadpool(lambda: publishing.set_stopped(rid, action == "stop", by=who))
             elif action == "reset":

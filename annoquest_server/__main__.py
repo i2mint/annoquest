@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     pa = sub.add_parser("publish-approve", help="let a reader's submissions be published (public mode: their first waits for you)")
     pa.add_argument("request_id")
     pa.add_argument("reader", help="the reader key publish-status shows")
+    pa.add_argument("--n", type=int, help="the submission you looked at in publish-status (refused if a newer one has arrived)")
     pstop = sub.add_parser("publish-stop", help="stop publishing a request (submissions are still stored)")
     pstop.add_argument("request_id")
     pstop.add_argument("--resume", action="store_true", help="publish again, starting with what is pending")
@@ -126,11 +127,8 @@ def main(argv: list[str] | None = None) -> int:
                     _out(out)  # what failed, and nothing set up
                     return 1
             out["setup"] = setup_request(root, revs[-1]["request"], a.target, target, recreate=a.recreate)
-            from .submit import Publishing
-
-            # Copies that failed or were partial (all of them, after --recreate) are due again: the
-            # reader app's resumer makes them within a minute.
-            out["requeued"] = Publishing(root, targets, spawn=lambda fn: None).requeue(a.request_id, why="publish-setup", every=a.recreate)
+            # Copies that failed or were partial (all of them, after --recreate) are now due again
+            # (a new generation): the reader app's resumer makes them within a minute.
         except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
             p.error(str(e))
         _out(out)
@@ -153,7 +151,7 @@ def _publish_command(p: argparse.ArgumentParser, a: argparse.Namespace, root: Pa
         if a.cmd == "publish-status":
             _out(service.overview(a.request_id))
         elif a.cmd == "publish-approve":
-            _out(service.approve(a.request_id, a.reader, by="owner"))
+            _out(service.approve(a.request_id, a.reader, n=a.n, by="owner"))
         elif a.cmd == "publish-stop":
             _out({"stopped": service.set_stopped(a.request_id, not a.resume, by="owner")})
         elif a.cmd == "publish-reset":

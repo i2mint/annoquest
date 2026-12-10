@@ -29,6 +29,8 @@ describe('changes not submitted', () => {
     expect(nameChanged('Ana  B', 'Ana B')).toBe(false);
     expect(nameChanged('Ana', 'Ana B')).toBe(true);
     expect(nameChanged('ana@example.org', 'A reader')).toBe(false); // an email is never kept, so never a change
+    expect(nameChanged('Ana\u200b', 'Ana')).toBe(false); // invisible characters are not kept
+    expect(nameChanged('x'.repeat(80), 'x'.repeat(60))).toBe(false); // nor past 60 characters
     expect(nameChanged('', 'Ana')).toBe(false);
   });
 
@@ -36,6 +38,7 @@ describe('changes not submitted', () => {
     expect(unfinished({ state: 'failed', why: 'setup' })).toBe(true);
     expect(unfinished({ state: 'done', problems: { A1: 'refused' } })).toBe(true);
     expect(unfinished({ state: 'done' })).toBe(false);
+    expect(unfinished({ state: 'done', problems: { A1: 'moderated' } })).toBe(false); // only the owner can clear that
   });
 });
 
@@ -54,7 +57,7 @@ describe('the state line', () => {
     expect(line.details).toEqual([`A2: ${en.pubWhy('refused')}`]);
     expect(stateLine({ state: 'failed', why: 'setup' }, en).text).toContain(en.pubWhy('setup'));
     expect(stateLine({ state: 'failed', why: '/srv/data: permission denied' }, en).text).not.toContain('/srv');
-    for (const t of Object.values(catalogues)) for (const code of ['setup', 'refused', 'unavailable', 'server']) expect(t.pubWhy(code).length).toBeGreaterThan(10);
+    for (const t of Object.values(catalogues)) for (const code of ['setup', 'refused', 'unavailable', 'server', 'moderated']) expect(t.pubWhy(code).length).toBeGreaterThan(10);
   });
 });
 

@@ -356,6 +356,12 @@ def mk_app(
             return None, _err(400, "Say which device (device).")
         return reader_key(f"device:{device}", store.salt), None
 
+    def listed_reader(user: str | None, request: dict) -> dict:
+        """The request's entry for a signed-in reader (gateway mode), or {}: its name and id are the server's to use."""
+        if not (header or dev_user) or not user:
+            return {}
+        return next((r for r in request.get("readers") or [] if (r.get("email") or "").lower() == user), {})
+
     async def publish_mine(req: Request):
         rid = req.path_params["rid"]
         request, err = load(rid)
@@ -368,7 +374,10 @@ def mk_app(
         reader, err = submitter(req, req.query_params.get("device"))
         if err:
             return err
-        return JSONResponse(await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True)))
+        state = await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True))
+        if listed_reader(identity(req), request).get("name"):
+            state["nameFixed"] = True  # the request names this reader: the name they type is not used
+        return JSONResponse(state)
 
     async def publish_submit(req: Request):
         rid = req.path_params["rid"]
@@ -403,11 +412,10 @@ def mk_app(
             if not await run_in_threadpool(stored):
                 return _err(409, "Your last changes are still being saved; submit again in a moment.")
         name = data.get("name") if isinstance(data.get("name"), str) else None
-        if header or dev_user:
-            listed = next((r for r in request.get("readers") or [] if (r.get("email") or "").lower() == user), None)
-            name = (listed or {}).get("name") or name
+        listed = listed_reader(user, request)
+        name = listed.get("name") or name
         try:
-            await run_in_threadpool(lambda: publishing.submit(request, reader=reader, name=name, answers=data.get("answers")))
+            await run_in_threadpool(lambda: publishing.submit(request, reader=reader, name=name, answers=data.get("answers"), reader_id=listed.get("id")))
         except SubmitRefused as e:
             return _err(e.status, e.detail)
         return JSONResponse(await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True)), status_code=202)

@@ -495,7 +495,7 @@ function Publishing({ id }: { id: string }) {
                 </details>
               )}
               {!r.approved && (
-                <button className="primary" disabled={busy === r.reader} onClick={() => act(r.reader, { action: 'approve', reader: r.reader })}>
+                <button className="primary" disabled={busy === r.reader} onClick={() => act(r.reader, { action: 'approve', reader: r.reader, ...(r.n != null ? { n: r.n } : {}) })}>
                   {busy === r.reader ? 'Approving…' : 'Approve and copy'}
                 </button>
               )}

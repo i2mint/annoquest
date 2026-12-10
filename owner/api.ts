@@ -63,7 +63,7 @@ export const PublishOverview = z.object({
 });
 export type PublishOverview = z.infer<typeof PublishOverview>;
 
-export type PublishAction = { action: 'approve'; reader: string } | { action: 'stop' } | { action: 'resume' } | { action: 'reset'; key: string; reader?: string };
+export type PublishAction = { action: 'approve'; reader: string; n?: number } | { action: 'stop' } | { action: 'resume' } | { action: 'reset'; key: string; reader?: string };
 
 export const api = {
   config: async () => z.object({ viewer: z.string().nullish() }).parse(await call('/config')),

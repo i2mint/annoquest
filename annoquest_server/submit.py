@@ -11,10 +11,12 @@ it. Publishing then runs in a worker, never in the HTTP handler:
   while it held the lease is never stranded. Workers run in a small pool.
 - **Runs** are journalled per reader (``runs/<reader>/``): started; done (with the target's report);
   failed (a refusal that retrying cannot fix); stopped (GitHub unavailable or rate limited, the
-  pacer would wait too long, or the owner's stop switch), with a time before which it is not
-  retried (doubling, up to an hour); requeued (the owner's setup, reset or approval, or the reader
-  submitting the same again, after a failure or a partial copy). A resumer thread starts what is
-  due every minute.
+  pacer would wait too long, or an unexpected error), with a time before which it is not retried
+  (doubling, up to an hour); halted (the owner's stop switch); requeued (the reader submitting the
+  same again after a failure or a partial copy). Each run records the request's *generation*
+  (``publish.new_generation``: bumped by every setup, recreate and reset), so a run that finished
+  before the target changed under it is due again, with no race against a run in progress. A
+  resumer thread starts what is due every minute.
 - **Limits**: submissions per reader per hour, replies per submission, a stop switch per request
   (``switch/``, checked before every write), and the owner's approval of a reader in public mode.
   That a request needs approval is stored (``approval-required.json``, written by a public reader
@@ -55,14 +57,17 @@ from .publish import (
     RESUMABLE,
     GitHubError,
     Journal,
+    Halted,
     NotReady,
     PublishJob,
     Target,
     binding,
     current_place,
+    generations,
     halting,
     journal_for,
     lease,
+    new_generation,
     plain_name,
     publish_dir,
     reader_journal,
@@ -113,12 +118,13 @@ def _try_lease(path: Path) -> Iterator[bool]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def clean_answers(request: dict, answers: object, *, max_replies: int) -> dict:
-    """The answers a submission may carry (case 1): for the request's items only, in the viewer's
-    `Answer` shape, each field checked. The seam for another kind of submission (`Publishing.accept`)."""
+def clean_answers(request: dict, answers: object, *, max_replies: int, reader_id: str | None = None) -> dict:
+    """The answers a submission may carry (case 1): for the request's items only (and, with
+    `reader_id`, only the items for that reader), in the viewer's `Answer` shape, each field checked.
+    The seam for another kind of submission (`Publishing.accept`)."""
     if not isinstance(answers, dict):
         raise SubmitRefused(400, "answers must be an object, by item id")
-    item_ids = {i["id"] for i in request.get("items") or []}
+    item_ids = {i["id"] for i in request.get("items") or [] if reader_id is None or not i.get("readers") or reader_id in i["readers"]}
     out = {}
     for k, a in answers.items():
         if k not in item_ids or not isinstance(a, dict):
@@ -247,26 +253,32 @@ class Publishing:
         subs = self._submissions(rid, reader)
         return subs[-1] if subs else None
 
-    def submit(self, request: dict, *, reader: str, name: str | None, answers: object) -> dict:
+    def submit(self, request: dict, *, reader: str, name: str | None, answers: object, reader_id: str | None = None) -> dict:
         """Store one submission (write-once, numbered) and start publishing it. Returns the reader's state.
 
         Refused (`SubmitRefused`) when the request is not bound, the answers are malformed or too many,
         or the reader is over the hourly limit. Submitting what was last submitted stores nothing new;
-        after a failure or a partial copy it asks for the copy to be made again."""
+        after a failure or a partial copy it asks for the copy to be made again (counted in the hourly
+        limit like a submission). `reader_id`, when the server knows it (a signed-in reader listed in
+        the request), drops answers to items that are not for that reader."""
         rid = request["id"]
         if not self.bound(rid):
             raise SubmitRefused(404, "Submitting is not set up for this request.")
-        clean = self.accept(request, answers, max_replies=self.max_replies)
+        clean = self.accept(request, answers, max_replies=self.max_replies, reader_id=reader_id)
         shown = plain_name(name)  # escaped when rendered, never before
         subs = self._submissions(rid, reader)
         now = self.clock()
-        if sum(1 for s in subs if now - float(s.get("atEpoch") or 0) < 3600) >= self.per_hour:
+        asked = [e for e in self._runs(rid, reader).entries() if e.get("op") == "requeued" and e.get("by") == "reader"]
+        recent = sum(1 for x in [*subs, *asked] if now - float(x.get("atEpoch") or 0) < 3600)
+        if recent >= self.per_hour:
             raise SubmitRefused(429, f"At most {self.per_hour} submissions an hour: your answers are saved, submit again later.")
         if self.public:
             _write_once(self._dir(rid) / "approval-required.json", {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))})
         last = subs[-1] if subs else None
         if last and last.get("answers") == clean and last.get("name") == shown:
-            self._requeue_if_unfinished(rid, reader, why="submitted again")
+            run = self._last_run(rid, reader, last["n"])
+            if self._unfinished(run):
+                self._runs(rid, reader).append({"key": "run", "n": last["n"], "op": "requeued", "by": "reader", "atEpoch": now})
         else:
             d = self._subs(rid, reader)
             for _ in range(20):  # a concurrent submit may take the number: take the next
@@ -275,42 +287,33 @@ class Publishing:
                     break
             else:
                 raise SubmitRefused(503, "Could not store the submission; try again.")
-        if self.pending(rid, reader):
-            self.spawn(lambda: self.run(rid, reader))
+        self._start(rid, reader)
         return self.status(rid, reader)
+
+    def _start(self, rid: str, reader: str) -> None:
+        if self.due(rid, reader):
+            self.spawn(lambda: self.run(rid, reader))
 
     # ---- state ----
     def _last_run(self, rid: str, reader: str, n: int) -> dict | None:
         return next((e for e in reversed(self._runs(rid, reader).entries()) if e.get("n") == n), None)
 
-    def _unfinished(self, run: dict | None) -> bool:
-        """A run that ended without copying everything: failed, or done with problems."""
-        return bool(run) and (run["op"] == "failed" or (run["op"] == "done" and bool((run.get("report") or {}).get("problems"))))
-
-    def _requeue_if_unfinished(self, rid: str, reader: str, *, why: str) -> bool:
-        sub = self.latest(rid, reader)
-        if not sub or not self._unfinished(self._last_run(rid, reader, sub["n"])):
+    @staticmethod
+    def _unfinished(run: dict | None) -> bool:
+        """A run that ended without copying everything a new try could: failed, or done with problems
+        other than notes someone changed on GitHub (which only the owner's reset can clear)."""
+        if not run:
             return False
-        self._runs(rid, reader).append({"key": "run", "n": sub["n"], "op": "requeued", "why": why})
-        return True
+        if run["op"] == "failed":
+            return True
+        report = run.get("report") or {}
+        return run["op"] == "done" and bool(set(report.get("problems") or {}) - set(report.get("moderated") or []))
 
-    def requeue(self, rid: str, *, why: str, every: bool = False) -> int:
-        """After the owner's setup or reset: copy again every reader's latest submission that failed or
-        was copied only in part (`every`: all of them, as after ``--recreate``, whose new Discussion has
-        no replies yet). Returns how many were requeued."""
-        n = 0
-        for reader in self.readers(rid):
-            sub = self.latest(rid, reader)
-            if every and sub and (self._last_run(rid, reader, sub["n"]) or {}).get("op") == "done":
-                self._runs(rid, reader).append({"key": "run", "n": sub["n"], "op": "requeued", "why": why})
-                requeued = True
-            else:
-                requeued = self._requeue_if_unfinished(rid, reader, why=why)
-            if requeued:
-                n += 1
-                if self.pending(rid, reader):
-                    self.spawn(lambda reader=reader: self.run(rid, reader))
-        return n
+    def _stale(self, rid: str, run: dict) -> bool:
+        """A finished run made before the target changed under it (`publish.new_generation`): due again
+        when it was unfinished, and in any case after a recreate (a new Discussion, without its replies)."""
+        later = generations(self.root, rid)[int(run.get("gen") or 0) :]
+        return any(g.get("why") == "recreate" for g in later) or (bool(later) and self._unfinished(run))
 
     def status(self, rid: str, reader: str, *, for_reader: bool = False) -> dict:
         """What the reader is told: what they last submitted and how its copy is going.
@@ -318,7 +321,7 @@ class Publishing:
         ``state``: ``none`` (nothing submitted), ``waiting-approval``, ``paused`` (the owner's stop
         switch, or the target is gone from this server), ``queued``, ``publishing``, ``retrying``
         (stopped by GitHub, resumed later), ``done`` (``problems`` lists items not copied) or
-        ``failed``. For a reader (`for_reader`), the why is a reason code, never the text."""
+        ``failed``. For a reader (`for_reader`), each why is a reason code, never the text."""
         out: dict = {**(self.bound(rid) or {}), "state": "none"}
         sub = self.latest(rid, reader)
         if not sub:
@@ -327,9 +330,14 @@ class Publishing:
         run = self._last_run(rid, reader, sub["n"])
         op = run and run.get("op")
         why = (run or {}).get("reason" if for_reader else "why")
+        if op in ("done", "failed") and self._stale(rid, run):
+            op = "requeued"
         if op == "done":
-            problems = (run.get("report") or {}).get("problems") or {}
-            out |= {"state": "done", "at": run.get("at"), "problems": {k: "refused" for k in problems} if for_reader else problems}
+            report = run.get("report") or {}
+            problems = report.get("problems") or {}
+            if for_reader:
+                problems = {k: "moderated" if k in (report.get("moderated") or []) else "refused" for k in problems}
+            out |= {"state": "done", "at": run.get("at"), "problems": problems}
         elif op == "failed":
             out |= {"state": "failed", "why": why}
         elif self.stopped(rid) or not self.bound(rid):
@@ -348,7 +356,7 @@ class Publishing:
         if not sub or self.stopped(rid) or not self.bound(rid) or not self.approved(rid, reader):
             return False
         run = self._last_run(rid, reader, sub["n"])
-        return not run or run.get("op") not in ("done", "failed")
+        return not run or run.get("op") not in ("done", "failed") or self._stale(rid, run)
 
     def due(self, rid: str, reader: str) -> bool:
         """Pending, and not waiting out a stopped run's backoff."""
@@ -370,47 +378,58 @@ class Publishing:
             with _try_lease(self._dir(rid) / "leases" / f"{reader}.lock") as mine:
                 if not mine:
                     return  # the holder publishes the latest, and looks again when it lets go
-                stopped_now = False
-                while self.pending(rid, reader):
-                    stopped_now = self._publish_latest(rid, reader)
-                    if stopped_now:
-                        break
-            # Let go, then look again: a submission written while we held the lease is ours to publish.
-            if stopped_now or not self.pending(rid, reader):
+                ended = None
+                while ended is None and self.due(rid, reader):
+                    ended = self._publish_latest(rid, reader)
+            # Let go, then look again: a submission written (or the switch turned back on) while we
+            # held the lease is ours to publish. A run GitHub stopped waits for its backoff instead.
+            if ended == "stopped" or not self.due(rid, reader):
                 return
 
-    def _publish_latest(self, rid: str, reader: str) -> bool:
-        """One run. Returns True when it stopped, to be resumed later."""
+    def _backoff(self, runs: Journal, n: int) -> float:
+        """When a stopped run is tried again: 1 minute, doubling with each stop in a row, up to an hour."""
+        streak = 0
+        for prev in reversed(runs.entries()):
+            if prev.get("n") != n or prev.get("op") not in ("stopped", "started"):
+                break
+            streak += prev.get("op") == "stopped"
+        return self.clock() + min(MAX_BACKOFF, 60.0 * 2**streak)
+
+    def _publish_latest(self, rid: str, reader: str) -> str | None:
+        """One run. Returns ``"stopped"`` (GitHub stopped it: resumed after a backoff), ``"halted"``
+        (the owner's stop switch), or None (done or failed)."""
         sub = self.latest(rid, reader)
         runs = self._runs(rid, reader)
         rec = self.store.get_request(rid)
         name = binding(self.root, rid)
+        gen = len(generations(self.root, rid))
         if not rec or not name:
-            runs.append({"key": "run", "n": sub["n"], "op": "failed", "why": "the request or its binding is gone", "reason": "setup"})
-            return False
-        runs.append({"key": "run", "n": sub["n"], "op": "started"})
+            runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "failed", "why": "the request or its binding is gone", "reason": "setup"})
+            return None
+        runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "started"})
         try:
             target = self._target(name)
             job = PublishJob(request=rec["request"], answers=sub["answers"], reader=reader, display_name=sub["name"])
             with halting(lambda: self.stopped(rid)):
                 report = target.publish(job, journal=reader_journal(self.root, rid, name, target.place(), reader))
+        except Halted:
+            runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "halted", "why": "stopped by the owner"})
+            return "halted"
         except GitHubError as e:
             if e.kind in RESUMABLE:
-                streak = 0
-                for prev in reversed(runs.entries()):
-                    if prev.get("n") != sub["n"] or prev.get("op") not in ("stopped", "started"):
-                        break
-                    streak += prev.get("op") == "stopped"
-                wait = min(MAX_BACKOFF, 60.0 * 2**streak)
-                runs.append({"key": "run", "n": sub["n"], "op": "stopped", "why": str(e), "reason": _reason(e), "retryAt": self.clock() + wait})
-                return True
-            runs.append({"key": "run", "n": sub["n"], "op": "failed", "why": str(e), "reason": _reason(e)})
-            return False
-        except (NotReady, ValueError, ImportError, OSError) as e:
-            runs.append({"key": "run", "n": sub["n"], "op": "failed", "why": str(e), "reason": _reason(e)})
-            return False
-        runs.append({"key": "run", "n": sub["n"], "op": "done", "report": report})
-        return False
+                runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "stopped", "why": str(e), "reason": _reason(e), "retryAt": self._backoff(runs, sub["n"])})
+                return "stopped"
+            runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "failed", "why": str(e), "reason": _reason(e)})
+            return None
+        except (NotReady, ValueError) as e:
+            runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "failed", "why": str(e), "reason": _reason(e)})
+            return None
+        except Exception as e:  # noqa: BLE001 - an unexpected answer or a bug: retried after a backoff, never left "started"
+            _log.exception("publishing %s for one reader stopped on an unexpected error", rid)
+            runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "stopped", "why": f"{type(e).__name__}: {e}", "reason": "server", "retryAt": self._backoff(runs, sub["n"])})
+            return "stopped"
+        runs.append({"key": "run", "n": sub["n"], "gen": gen, "op": "done", "report": report})
+        return None
 
     def readers(self, rid: str) -> list[str]:
         d = self._dir(rid) / "submissions"
@@ -445,16 +464,18 @@ class Publishing:
         return t
 
     # ---- the owner's controls ----
-    def approve(self, rid: str, reader: str, *, by: str | None = None) -> dict:
-        """Let a reader's submissions be published under the name of their latest one, and publish it now."""
+    def approve(self, rid: str, reader: str, *, n: int | None = None, by: str | None = None) -> dict:
+        """Let a reader's submissions be published under the name of their latest one, and publish it now.
+        `n`: the submission the owner looked at; refused when a newer one has arrived since."""
         if not READER_KEY.match(reader):
             raise ValueError(f"not a reader key: {reader!r}")
         sub = self.latest(rid, reader)
         if not sub:
             raise ValueError("this reader has submitted nothing")
+        if n is not None and sub["n"] != n:
+            raise ValueError(f"this reader has submitted again (submission {sub['n']}, you looked at {n}): look again before approving")
         Journal(self._dir(rid) / "approvals" / reader).append({"key": "approval", "op": "done", "name": sub.get("name"), "n": sub["n"], "by": by})
-        if self.pending(rid, reader):
-            self.spawn(lambda: self.run(rid, reader))
+        self._start(rid, reader)
         return self.status(rid, reader)
 
     def set_stopped(self, rid: str, stopped: bool, *, by: str | None = None) -> bool:
@@ -463,8 +484,7 @@ class Publishing:
         Journal(self._dir(rid) / "switch").append({"key": "switch", "op": "done", "stopped": bool(stopped), "by": by})
         if not stopped:
             for reader in self.readers(rid):
-                if self.pending(rid, reader):
-                    self.spawn(lambda reader=reader: self.run(rid, reader))
+                self._start(rid, reader)
         return self.stopped(rid)
 
     def _journal(self, rid: str, reader: str | None = None) -> tuple[Target, Journal]:
@@ -484,7 +504,9 @@ class Publishing:
         with lease(lock):
             target, journal = self._journal(rid, reader)
             done = target.reset(key, journal=journal)
-        self.requeue(rid, why=f"reset {key}")
+        new_generation(self.root, rid, why=f"reset {key}")
+        for r in self.readers(rid):
+            self._start(rid, r)
         return done
 
     def overview(self, rid: str) -> dict:

@@ -52,6 +52,25 @@ python -m annoquest_server events <request id>                             # eve
 
 They use the same data directory as the app (`ANNOQUEST_SERVER_DATA_DIR`, or `--data-dir`). The signing secret for links is made on first use, in `<data dir>/secret`.
 
+## Publishing to a GitHub Discussion (in progress)
+
+A request of pre-indexed notes can be copied to a GitHub Discussion: one comment per note, and readers' replies under each, posted by a GitHub App on the reader's behalf. annoquest's store stays the record. The design is [ADR 0001](../docs/adr/0001-publish-targets.md). This release has the server side and its owner command. The reader's Submit button comes next.
+
+1. Register a GitHub App with one permission, Discussions: read and write. Install it on one private repository, and put the base64 of its private key in `ANNOQUEST_GITHUB_PRIVATE_KEY_B64`. Install the `github` extra: `pip install 'annoquest-server[github]'`.
+2. Name the target in `<data dir>/targets.json`:
+
+   ```json
+   {"notes": {"kind": "github-discussion", "repo": "owner/name", "category": "Annotations", "app": "<the App's slug>"}}
+   ```
+
+3. Bind a request to it and set up its Discussion. `--check` runs the live check once per target first: it creates and deletes a test discussion.
+
+   ```bash
+   python -m annoquest_server publish-setup <request id> --target notes --check
+   ```
+
+   Run it again after each new revision of the request: it adds, rewords or marks removed notes, and never duplicates a comment. A request is bound to one target for good. A public repository is refused unless the target says `"allow_public": true`.
+
 ## The owner page
 
 `mk_owner_app` is the same, as a page: every request with its readers, each reader's comments, answers and time per page (with downloads of the export), and a link maker. It reads the same data directory and is meant to be mounted **behind a sign-in that lets only the owner in** (on enlace: its own app with `access = "protected:user"` and `allowed_users`); every caller is treated as the owner. Pass `owners` and `identity` (e.g. `enlace_identity`) to also refuse anyone else in the app itself.

@@ -22,6 +22,7 @@ import { fill, introText } from './i18n';
 import { groupThreads, type Thread, type ThreadComment } from '../src/events';
 import { mergeResponses, readerMarkdown } from '../src/collect';
 import { adoptDevice, forgetDevice, resumeLink } from './device';
+import { MoreInfo, aboutFacts } from './about';
 const TONE_CLASS: Record<Option['tone'], string> = { positive: 'tone-pos', neutral: 'tone-neu', attention: 'tone-att', blocking: 'tone-blk' };
 
 // ---------------------------------------------------------------------------
@@ -610,6 +611,7 @@ function Intro({ request, items, onStart }: { request: Request; items: Item[]; o
         ))}
       </ul>
       <p className="hint">{t.startHint(request.sink.kind === 'http')}</p>
+      <About request={request} />
       {needName && (
         <label className="field">
           {t.yourNameForAnswers}
@@ -899,7 +901,17 @@ function Done({ request, items, sink }: { request: Request; items: Item[]; sink:
 
 // ---------------------------------------------------------------------------
 
-/** The freeform panel's head: the instructions (which say that reading is recorded), and a name. */
+/** "More information" for this request and this reader (see `about.tsx`). */
+function About({ request }: { request: Request }) {
+  const t = useT();
+  const reader = useViewer((s) => s.reader);
+  const serverUser = useViewer((s) => s.serverUser);
+  const preview = useViewer((s) => s.preview);
+  const group = useViewer((s) => !!s.group);
+  return <MoreInfo facts={aboutFacts({ request, reader, serverUser, preview, group })} t={t} />;
+}
+
+/** The freeform panel's head: the instructions, "More information" (which says what is recorded), and a name. */
 function Freeform({ request }: { request: Request }) {
   const responses = useViewer((s) => s.responses);
   const reader = useViewer((s) => s.reader);
@@ -914,6 +926,7 @@ function Freeform({ request }: { request: Request }) {
           <Linked text={p} />
         </p>
       ))}
+      <About request={request} />
       {needName && (
         <label className="field">
           {t.yourNameForComments}

@@ -12,10 +12,11 @@
  *
  * Only the viewer's chrome is translated. What the requester wrote (titles, items,
  * intros, option labels) is shown as written, with one exception: the default intro
- * of a content link (`CONTENT_INTRO`), which is the disclosure that reading is
- * recorded, is shown in the reader's language with the same meaning. The request
- * itself keeps the English text, so every reader of one link registers the same
- * request whatever their language.
+ * of a content link (`CONTENT_INTRO`) is shown as `contentIntro`, a short version in
+ * the reader's language; what it used to say in full (what is recorded, coming back)
+ * is in "More information" (`about.tsx`). The request itself keeps the English text,
+ * unchanged, so every reader of one link registers the same request whatever their
+ * language, and links made before stay valid.
  */
 import { CONTENT_INTRO } from '../src/content';
 import type { Priority } from '../src/spec';
@@ -128,8 +129,11 @@ export const en = {
   download: 'Download',
   replySubject: (title: string) => `Re: ${title}`,
   // Freeform
-  /** The default intro of a content link: also the notice that reading is recorded. Same meaning in every language. */
-  contentIntro: CONTENT_INTRO,
+  /**
+   * What a content link's default intro (`CONTENT_INTRO`) shows, in two sentences: the details
+   * (pages recorded, coming back, who you are here, who sees it) are in "More information".
+   */
+  contentIntro: 'Highlight any passage to comment on it. Everything is saved and sent as you go.',
   freeformDefaultIntro: 'Select any passage in the page to comment on it.',
   yourNameForComments: 'Your name (optional, so your comments can be told apart)',
   selectHint: 'Select some text in the page, then “Comment on this”.',
@@ -168,6 +172,18 @@ export const en = {
   resumeNo: 'No, keep this browser’s',
   resumeAdopted: 'This browser continues comments from another device.',
   resumeUndo: 'Go back to this browser’s own',
+  // More information (see about.tsx: which sentences show depends on the request and the reader)
+  moreInfo: 'More information',
+  aboutSent: 'What you write is sent as you write it: there is nothing to save or submit.',
+  aboutLocal: 'What you write is kept in this browser; nothing is sent unless you send it yourself.',
+  aboutTracked: 'The pages you open, and how long you spend on each, are recorded too.',
+  aboutEdit: 'You can come back to this link and change or delete what you wrote at any time.',
+  aboutAccount: 'You are signed in, so you are recognised by your account: on any device, you see and continue what you wrote.',
+  aboutLink: 'This link names you, so what you write on any device is filed under the same name. Each device and browser shows only what was written on it.',
+  aboutDevice:
+    'You are recognised by this device and browser, not by an account or a name. Open this link on another device or browser and you are a new reader there: what you write there is saved too, but you will not see what you wrote here, and the sender sees two readers.',
+  aboutResume: 'To carry on from here elsewhere, use “Continue on another device”, below your comments: it gives you a private link.',
+  aboutOwnerOnly: 'The person who sent you this link sees what you write; other readers of the link do not.',
 };
 
 export type Messages = typeof en;
@@ -263,8 +279,7 @@ export const fr: Messages = {
   emailIt: "L'envoyer par e-mail",
   download: 'Télécharger',
   replySubject: (title) => `Re : ${title}`,
-  contentIntro:
-    "Parcourez la page et surlignez n'importe quel passage pour le commenter. Il n'y a rien à enregistrer ni à soumettre : tout ce que vous faites ici est envoyé automatiquement au fur et à mesure, y compris les pages que vous ouvrez et le temps que vous passez sur chacune. Vous pouvez revenir à ce lien et modifier vos commentaires à tout moment.",
+  contentIntro: "Surlignez n'importe quel passage pour le commenter. Tout est enregistré et envoyé au fur et à mesure.",
   freeformDefaultIntro: "Sélectionnez n'importe quel passage de la page pour le commenter.",
   yourNameForComments: 'Votre nom (facultatif, pour distinguer vos commentaires)',
   selectHint: 'Sélectionnez du texte dans la page, puis « Commenter ce passage ».',
@@ -301,6 +316,18 @@ export const fr: Messages = {
   resumeNo: 'Non, garder ceux de ce navigateur',
   resumeAdopted: 'Ce navigateur continue des commentaires d’un autre appareil.',
   resumeUndo: 'Revenir à ceux de ce navigateur',
+  moreInfo: "Plus d'informations",
+  aboutSent: "Ce que vous écrivez est envoyé au fur et à mesure : il n'y a rien à enregistrer ni à soumettre.",
+  aboutLocal: "Ce que vous écrivez est gardé dans ce navigateur ; rien n'est envoyé, sauf si vous l'envoyez vous-même.",
+  aboutTracked: 'Les pages que vous ouvrez, et le temps que vous passez sur chacune, sont aussi enregistrés.',
+  aboutEdit: 'Vous pouvez revenir à ce lien et modifier ou supprimer ce que vous avez écrit à tout moment.',
+  aboutAccount: 'Votre compte vous identifie : vous retrouvez ce que vous avez écrit sur n’importe quel appareil.',
+  aboutLink:
+    'Ce lien vous nomme : ce que vous écrivez sur n’importe quel appareil est classé sous le même nom. Chaque appareil et navigateur ne montre que ce qui y a été écrit.',
+  aboutDevice:
+    'Cet appareil et ce navigateur vous identifient, pas un compte ni un nom. Si vous ouvrez ce lien sur un autre appareil ou navigateur, vous y êtes une nouvelle personne : ce que vous y écrivez est aussi enregistré, mais vous n’y verrez pas ce que vous avez écrit ici, et l’expéditeur verra deux personnes différentes.',
+  aboutResume: 'Pour continuer ailleurs, utilisez « Continuer sur un autre appareil », sous vos commentaires : vous obtenez un lien privé.',
+  aboutOwnerOnly: "La personne qui vous a envoyé ce lien voit ce que vous écrivez ; les autres lecteurs de ce lien ne le voient pas.",
 };
 
 /** Every catalogue, by language (the list is `LANGS` in `src/lang.ts`; a missing one fails the type check). */

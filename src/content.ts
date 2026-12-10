@@ -18,7 +18,12 @@
 import { toBase64Url } from './link';
 import { Request } from './spec';
 
-/** The instructions a content link opens with; they double as the notice that reading is recorded. */
+/**
+ * The instructions a content link's request carries. Never change this text: it is part of every
+ * content request already registered, and the server refuses a different body under the same id
+ * (409), so every link made before would stop opening. What readers see is the viewer's
+ * `contentIntro` (short, in their language) and its "More information" panel (`viewer/about.tsx`).
+ */
 export const CONTENT_INTRO =
   'Read through the page and highlight any passage to comment on it. There is nothing to save or submit: everything you do here is sent automatically as you go, including which pages you open and how long you spend on each. You can come back to this link and edit your comments at any time.';
 

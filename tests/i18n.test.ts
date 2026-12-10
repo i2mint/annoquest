@@ -23,12 +23,19 @@ describe('viewer language', () => {
 
   it('shows the content-link disclosure in the reader language, and anything else as written', () => {
     expect(introText(CONTENT_INTRO, fr)).toBe(fr.contentIntro);
-    expect(introText(CONTENT_INTRO, en)).toBe(CONTENT_INTRO);
+    expect(introText(CONTENT_INTRO, en)).toBe(en.contentIntro);
     expect(introText('Lisez la section 2.', fr)).toBe('Lisez la section 2.');
     expect(introText(undefined, fr)).toBeUndefined();
-    // The disclosure keeps its substance: automatic sending, and what is recorded.
-    expect(fr.contentIntro).toMatch(/envoyé automatiquement/);
-    expect(fr.contentIntro).toMatch(/pages que vous ouvrez et le temps que vous passez/);
+  });
+
+  it('keeps the content intro short: at most two sentences, in every language', () => {
+    for (const [lang, cat] of Object.entries(catalogues)) expect(cat.contentIntro.split(/(?<=[.!?])\s+/).length, lang).toBeLessThanOrEqual(2);
+  });
+
+  it('never changes the intro content requests carry (registered requests hold it: a new text would 409 every old link)', () => {
+    expect(CONTENT_INTRO).toBe(
+      'Read through the page and highlight any passage to comment on it. There is nothing to save or submit: everything you do here is sent automatically as you go, including which pages you open and how long you spend on each. You can come back to this link and edit your comments at any time.',
+    );
   });
 
   it('has every message in every catalogue, with the same shape', () => {

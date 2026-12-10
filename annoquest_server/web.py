@@ -39,7 +39,9 @@ from starlette.routing import Route
 
 from .content import group_allows, is_content_request, load_secret, token_allows
 from .proxy import PROXY_HEADERS, ProxyRefused, decode, notice_page, proxy_link, rewrite, safe_fetch
-from .store import Store, valid_id, well_formed, well_formed_batch
+from .publish import TARGETS_FILE, load_targets
+from .store import Store, reader_key, valid_id, well_formed, well_formed_batch
+from .submit import Publishing, SubmitRefused
 
 _log = logging.getLogger(__name__)
 
@@ -47,6 +49,7 @@ IDENTITY_MAX_CHARS = 254
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_RESPONSES_BYTES = 2 * 1024 * 1024
 MAX_EVENTS_BYTES = 256 * 1024
+MAX_SUBMIT_BYTES = 2 * 1024 * 1024
 #: Posts kept per device and request: about two days of continuous reading; bounds what a stranger can store.
 MAX_EVENT_FILES = 20_000
 #: For documents served at /doc/: no script, still same-origin (so the viewer can read the frame).
@@ -91,6 +94,8 @@ def mk_app(
     fetch=safe_fetch,
     record_client: bool | None = None,
     trust_forwarded_for: bool = False,
+    targets: dict | None = None,
+    publish_options: dict | None = None,
 ) -> Starlette:
     """Make the app.
 
@@ -115,6 +120,11 @@ def mk_app(
         the client's body. A host that enables it should say so on the page that sends events.
     :param trust_forwarded_for: take the IP from the first ``X-Forwarded-For`` address (only when
         the app runs behind a proxy you trust, which overwrites that header); else the socket peer.
+    :param targets: publish targets by name (``publish.load_targets``), for Submit
+        (docs/adr/0001-publish-targets.md). Default: the operator's ``targets.json`` in the data
+        directory, and none when there is no such file: Submit then only records ``finish``.
+    :param publish_options: keyword arguments for ``submit.Publishing`` (limits; ``spawn``), plus
+        ``resume_every`` (seconds; default 60, ``None`` for no resumer thread).
     """
     header = identity_header or os.environ.get("ANNOQUEST_IDENTITY_HEADER") or None
     owner_set = {o.strip().lower() for o in (owners if owners is not None else os.environ.get("ANNOQUEST_OWNERS", "").split(",")) if o.strip()}
@@ -138,6 +148,7 @@ def mk_app(
         if not _secret:
             _secret.append(load_secret(store.root))
         return _secret[0]
+    publishing = _publishing(store, targets, secret, public=public, options=publish_options)
     viewer_path = _viewer_path(viewer)
     if viewer_path is None or not viewer_path.is_file():
         _log.warning("no built viewer found (looked at %s); `/` will say so", [str(p) for p in VIEWER_CANDIDATES])
@@ -336,6 +347,79 @@ def mk_app(
         name = store.add_events(rid, {k: v for k, v in data.items() if k not in server_set}, by=user, client=client_details(req))
         return JSONResponse({"saved": name}, status_code=201)
 
+    def submitter(req: Request, device: object) -> tuple[str | None, JSONResponse | None]:
+        """The submitting reader's key, as their events are keyed: their sign-in, else their device."""
+        user = identity(req)
+        if header or dev_user:
+            return (reader_key(user, store.salt), None) if user else (None, _err(401, "Sign in to submit."))
+        if not isinstance(device, str) or not device or len(device) > 64:
+            return None, _err(400, "Say which device (device).")
+        return reader_key(f"device:{device}", store.salt), None
+
+    def listed_reader(user: str | None, request: dict) -> dict:
+        """The request's entry for a signed-in reader (gateway mode), or {}: its name and id are the server's to use."""
+        if not (header or dev_user) or not user:
+            return {}
+        return next((r for r in request.get("readers") or [] if (r.get("email") or "").lower() == user), {})
+
+    async def publish_mine(req: Request):
+        rid = req.path_params["rid"]
+        request, err = load(rid)
+        if err:
+            return err
+        if not may_read(identity(req), request):
+            return _err(403, "This request was not sent to you.")
+        if publishing is None or not publishing.bound(rid):
+            return _err(404, "Submitting is not set up for this request.")
+        reader, err = submitter(req, req.query_params.get("device"))
+        if err:
+            return err
+        state = await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True))
+        if listed_reader(identity(req), request).get("name"):
+            state["nameFixed"] = True  # the request names this reader: the name they type is not used
+        return JSONResponse(state)
+
+    async def publish_submit(req: Request):
+        rid = req.path_params["rid"]
+        user = identity(req)
+        request, err = load(rid)
+        if err:
+            return err
+        if not may_read(user, request):
+            return _err(403, "This request was not sent to you.")
+        if publishing is None or not publishing.bound(rid):
+            return _err(404, "Submitting is not set up for this request.")
+        data, err = await body_json(req, MAX_SUBMIT_BYTES)
+        if err:
+            return err
+        if not isinstance(data, dict):
+            return _err(400, "The body is not a submission.")
+        reader, err = submitter(req, data.get("device"))
+        if err:
+            return err
+        last, device = data.get("lastEvent"), data.get("device")
+        if last is not None:
+            # The submission must not get ahead of the event log: answer "still sending" until the
+            # reader's last event is stored, so what is copied to the target is also on the record.
+            # Only the submitting device's own folder is read (the sink posts from it), off the event loop.
+            if not isinstance(device, str) or not device or len(device) > 64:
+                return _err(400, "Say which device (device).")
+
+            def stored() -> bool:
+                mine = [b for b in store.events(rid, device=device) if not (header or dev_user) or b.get("by") == user]
+                return any(e.get("id") == last for b in mine for e in b.get("events") or [])
+
+            if not await run_in_threadpool(stored):
+                return _err(409, "Your last changes are still being saved; submit again in a moment.")
+        name = data.get("name") if isinstance(data.get("name"), str) else None
+        listed = listed_reader(user, request)
+        name = listed.get("name") or name
+        try:
+            await run_in_threadpool(lambda: publishing.submit(request, reader=reader, name=name, answers=data.get("answers"), reader_id=listed.get("id")))
+        except SubmitRefused as e:
+            return _err(e.status, e.detail)
+        return JSONResponse(await run_in_threadpool(lambda: publishing.status(rid, reader, for_reader=True)), status_code=202)
+
     async def group_endpoint(req: Request):
         """A review group's comments (and the owner's resolves), for a holder of the group's link."""
         rid, group = req.path_params["rid"], req.path_params["group"]
@@ -425,9 +509,27 @@ def mk_app(
         Route(f"{api}/requests/{{rid}}/revisions", revisions_endpoint, methods=["GET", "POST"]),
         Route(f"{api}/requests/{{rid}}/revisions/{{n}}", revision_n),
         Route(f"{api}/requests/{{rid}}/responses/mine", mine),
+        Route(f"{api}/requests/{{rid}}/publish", publish_submit, methods=["POST"]),
+        Route(f"{api}/requests/{{rid}}/publish/mine", publish_mine),
         Route(f"{api}/{{rest:path}}", api_404, methods=["GET", "POST", "PUT", "DELETE"]),
     ]
     return Starlette(routes=routes)
+
+
+def _publishing(store: Store, targets: dict | None, secret, *, public: bool, options: dict | None) -> Publishing | None:
+    """The Submit service, or None when no target is configured (the default)."""
+    opts = dict(options or {})
+    every = opts.pop("resume_every", 60.0)
+    if targets is None:
+        if not (store.root / TARGETS_FILE).is_file():
+            return None
+        targets = load_targets(store.root, secret=secret())
+    if not targets:
+        return None
+    service = Publishing(store.root, targets, public=public, **opts)
+    if every:
+        service.start_resumer(every)
+    return service
 
 
 #: Preset for gateways that assert the signed-in user's email in ``X-Iq-User``.

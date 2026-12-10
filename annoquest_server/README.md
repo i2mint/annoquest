@@ -39,6 +39,8 @@ Only configure an identity header that your gateway **overwrites** on every requ
 | GET | `/api/requests/<id>/responses/mine` | the caller | their latest save |
 | GET | `/api/requests/<id>/responses` | owners | everyone's latest |
 | GET | `/doc/<path>` | anyone who reaches the app | a file from `docs_dir` |
+| POST | `/api/requests/<id>/publish` | a reader (public: by device) | submit `{"device", "name", "answers", "lastEvent"}` to the bound target: 202 with the state; 409 until `lastEvent` is stored; 404 when the request is not bound; 429 over the hourly limit |
+| GET | `/api/requests/<id>/publish/mine?device=` | the caller | where Submit copies to, and the state of their latest submission |
 
 In public mode, a request is registered by the owner on the server (`python -m annoquest_server put-request request.json`; a changed file becomes a new revision), or, for a content link, by the viewer (its token is the permission).
 
@@ -52,9 +54,11 @@ python -m annoquest_server events <request id>                             # eve
 
 They use the same data directory as the app (`ANNOQUEST_SERVER_DATA_DIR`, or `--data-dir`). The signing secret for links is made on first use, in `<data dir>/secret`.
 
-## Publishing to a GitHub Discussion (in progress)
+## Publishing to a GitHub Discussion
 
-A request of pre-indexed notes can be copied to a GitHub Discussion: one comment per note, and readers' replies under each, posted by a GitHub App on the reader's behalf. annoquest's store stays the record. The design is [ADR 0001](../docs/adr/0001-publish-targets.md). This release has the server side and its owner command. The reader's Submit button comes next.
+A request of pre-indexed notes can be copied to a GitHub Discussion: one comment per note, and readers' replies under each, posted by a GitHub App on the reader's behalf. annoquest's store stays the record. The design is [ADR 0001](../docs/adr/0001-publish-targets.md).
+
+When a request is bound, the viewer shows a **Submit** button on its last screen and says, under "More information", where replies are copied. A submission is stored first (write-once, numbered), then copied by a worker in the background, so the reader can close the tab and a GitHub outage delays the copy without losing it. A second submit updates the reader's replies, deletes the ones they withdrew, and never duplicates. The app resumes pending work at start and every minute.
 
 1. Register a GitHub App with one permission, Discussions: read and write. Install it on one private repository, and put the base64 of its private key in `ANNOQUEST_GITHUB_PRIVATE_KEY_B64`. Install the `github` extra: `pip install 'annoquest-server[github]'`.
 2. Name the target in `<data dir>/targets.json`:
@@ -70,6 +74,20 @@ A request of pre-indexed notes can be copied to a GitHub Discussion: one comment
    ```
 
    Run it again after each new revision of the request: it adds, rewords or marks removed notes, and never duplicates a comment. A request is bound to one target for good, once its first setup succeeds. A public repository is refused unless the target says `"allow_public": true`. If the Discussion is deleted on GitHub, publishing stops until you run it with `--recreate`.
+
+4. Run the app with the same data directory and environment: `mk_app` reads `targets.json` itself (or pass `targets=`). With no `targets.json` there is no Submit, as before.
+
+The owner's controls, here or on the owner page (its Submit section):
+
+```bash
+python -m annoquest_server publish-status <request id>            # each reader's submission and copy; flagged notes and replies
+python -m annoquest_server publish-approve <request id> <reader> [--n N]  # public mode: a reader waits for this (per name; --n: the submission you read)
+python -m annoquest_server publish-stop <request id> [--resume]   # the stop switch: submissions are stored, nothing more is written
+python -m annoquest_server publish-reset <request id> note:A1     # a note changed or deleted on GitHub: the next write replaces it
+python -m annoquest_server publish-run [<request id>]             # copy what is pending now, in the foreground
+```
+
+Limits: 12 submissions per reader an hour and 200 replies per submission (`publish_options` on `mk_app`), and one write budget for the whole server (20 a minute, 300 an hour). A run that GitHub stops is retried after a wait that doubles from a minute to an hour. `publish-setup` and `publish-reset` make the copies that failed or were partial due again (all of them after `--recreate`). Moving the repository or the App to another owner is in the ADR's [Transfer](../docs/adr/0001-publish-targets.md#transfer) section.
 
 ## The owner page
 

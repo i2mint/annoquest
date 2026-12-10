@@ -23,13 +23,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from .content import content_link, load_secret, origin_of
+from .publish import GitHubError, NotReady
 from .store import Store, reader_key, valid_group, valid_id
-from .web import default_data_dir
+from .web import _publishing, default_data_dir
 
 MAX_LINK_BODY_BYTES = 8 * 1024
 MAX_URL_CHARS = 2048
@@ -57,6 +59,8 @@ def mk_owner_app(
     identity: Callable[[Request], str | None] | None = None,
     page: str | os.PathLike | None = None,
     api_prefix: str = "/api",
+    targets: dict | None = None,
+    publish_options: dict | None = None,
 ) -> Starlette:
     """Make the owner's app.
 
@@ -67,12 +71,19 @@ def mk_owner_app(
     :param identity: how to read the caller's identity from a request (e.g. :func:`enlace_identity`).
     :param page: the built owner page, served at ``/`` (default: ``frontend/dist/owner.html``, then ``dist/owner.html``).
     :param api_prefix: where the API lives (``""`` under a platform that mounts it at an API path).
+    :param targets: publish targets by name, as for the reader app (default: the data directory's
+        ``targets.json``; none without it). The owner approves readers, stops and resumes
+        publishing, and clears flags here (docs/adr/0001-publish-targets.md).
+    :param publish_options: keyword arguments for ``submit.Publishing`` (no resumer thread by
+        default here: the reader app runs it).
     """
     store = Store(Path(data_dir) if data_dir else default_data_dir())
     viewer = viewer_url if viewer_url is not None else os.environ.get("ANNOQUEST_VIEWER_URL", "")
     owner_set = {o.strip().lower() for o in owners or [] if o.strip()}
     api = api_prefix.rstrip("/")
     page_path = Path(page) if page else next((p for p in OWNER_PAGE_CANDIDATES if p.is_file()), None)
+    # Never public here: whether a request's readers need approval is stored by the reader app (submit.py).
+    publishing = _publishing(store, targets, lambda: load_secret(store.root), public=False, options={"resume_every": None, **(publish_options or {})})
 
     def refused(req: Request) -> Response | None:
         if not owner_set:
@@ -155,6 +166,48 @@ def mk_owner_app(
         store.add_events(rid, batch, by=who)
         return JSONResponse({"saved": True, "event": event}, status_code=201)
 
+    async def publish(req: Request):
+        """GET: a request's publishing (the switch, each reader's state, what is flagged). POST: one of
+        ``{"action": "approve", "reader"}``, ``{"action": "stop"}``, ``{"action": "resume"}``,
+        ``{"action": "reset", "key", "reader"?}``."""
+        rid = req.path_params["rid"]
+        if not valid_id(rid) or not store.get_request(rid):
+            return _err(404, "No such request.")
+        if publishing is None:
+            return JSONResponse({"bound": False, "configured": False})
+        if req.method == "GET":
+            return JSONResponse(await run_in_threadpool(publishing.overview, rid))
+        if not publishing.bound(rid):
+            return _err(404, "This request is not bound to a publish target (publish-setup).")
+        raw = await req.body()
+        if len(raw) > MAX_LINK_BODY_BYTES:
+            return _err(413, "Body too large.")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return _err(400, "Body is not JSON.")
+        action = data.get("action") if isinstance(data, dict) else None
+        who = (identity(req) if identity else None) or None
+        try:
+            if action == "approve":
+                n = data.get("n")
+                if n is not None and (not isinstance(n, int) or isinstance(n, bool)):
+                    return _err(400, "n is the submission number you looked at.")
+                await run_in_threadpool(lambda: publishing.approve(rid, str(data.get("reader") or ""), n=n, by=who))
+            elif action in ("stop", "resume"):
+                await run_in_threadpool(lambda: publishing.set_stopped(rid, action == "stop", by=who))
+            elif action == "reset":
+                key, reader = data.get("key"), data.get("reader")
+                if not isinstance(key, str) or not key or len(key) > 300:
+                    return _err(400, "Say which key to reset.")
+                done = await run_in_threadpool(lambda: publishing.reset(rid, key, reader=reader if isinstance(reader, str) and reader else None))
+                return JSONResponse({**publishing.overview(rid), "reset": done})
+            else:
+                return _err(400, 'Send {"action": "approve" | "stop" | "resume" | "reset", ...}.')
+        except (ValueError, NotReady, GitHubError) as e:
+            return _err(400, str(e))
+        return JSONResponse(await run_in_threadpool(publishing.overview, rid))
+
     async def home(req: Request):
         if page_path and page_path.is_file():
             return FileResponse(page_path, media_type="text/html", headers={"Cache-Control": "no-cache"})
@@ -171,6 +224,7 @@ def mk_owner_app(
         Route(f"{api}/requests/{{rid}}/events", guarded(events)),
         Route(f"{api}/links", guarded(links), methods=["POST"]),
         Route(f"{api}/requests/{{rid}}/resolve", guarded(resolve), methods=["POST"]),
+        Route(f"{api}/requests/{{rid}}/publish", guarded(publish), methods=["GET", "POST"]),
         Route(f"{api}/{{rest:path}}", guarded(api_404), methods=["GET", "POST", "PUT", "DELETE"]),
     ]
     return Starlette(routes=routes)

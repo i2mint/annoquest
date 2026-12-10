@@ -26,6 +26,8 @@ class FakeGitHub:
         self.comments: dict[str, dict] = {}
         self.fail: list[tuple[str, str]] = []
         self.calls: list[str] = []
+        #: GitHub is down: every call fails as a 5xx would (a read, or a write GitHub did not take).
+        self.down = False
         self._ids = itertools.count(1)
 
     # what the tests read
@@ -51,6 +53,8 @@ class FakeGitHub:
     def __call__(self, token: str, query: str, variables: dict) -> dict:
         op = re.search(r"(?:query|mutation)\s+(\w+)", query).group(1)
         self.calls.append(op)
+        if self.down:
+            raise GitHubError("retry", "HTTP 502: GitHub is unavailable")
         mode = None
         if self.fail and self.fail[0][0] == op:
             mode = self.fail.pop(0)[1]

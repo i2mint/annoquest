@@ -4,6 +4,11 @@
     python -m annoquest_server put-request <request.json>                register a request (write-once)
     python -m annoquest_server events <request id>                       its event batches, as JSON (for `annoquest export`)
     python -m annoquest_server publish-setup <request id> --target NAME [--check] [--recreate]   bind a request to a publish target and set up its Discussion
+    python -m annoquest_server publish-status <request id>              each reader's submission and its copy; what is flagged
+    python -m annoquest_server publish-approve <request id> <reader>    let a reader's submissions be published (public mode)
+    python -m annoquest_server publish-stop <request id> [--resume]     the stop switch: store submissions, publish nothing (--resume: publish again)
+    python -m annoquest_server publish-reset <request id> <key> [--reader R]   clear a flagged note (or a reader's reply): the next write replaces it
+    python -m annoquest_server publish-run [<request id>]               publish what is pending now, in the foreground
 
 The data directory is ``$ANNOQUEST_SERVER_DATA_DIR`` (else ``~/.local/share/annoquest/server``),
 the same one the app uses; ``--data-dir`` overrides it. Output is JSON, errors exit non-zero.
@@ -46,6 +51,21 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("--target", required=True, help="a target named in the data directory's targets.json")
     ps.add_argument("--check", action="store_true", help="first run the target's live check (creates and deletes a test Discussion)")
     ps.add_argument("--recreate", action="store_true", help="make the Discussion again if it was deleted on GitHub")
+    pst = sub.add_parser("publish-status", help="a request's publishing: each reader's state, what is flagged")
+    pst.add_argument("request_id")
+    pa = sub.add_parser("publish-approve", help="let a reader's submissions be published (public mode: their first waits for you)")
+    pa.add_argument("request_id")
+    pa.add_argument("reader", help="the reader key publish-status shows")
+    pa.add_argument("--n", type=int, help="the submission you looked at in publish-status (refused if a newer one has arrived)")
+    pstop = sub.add_parser("publish-stop", help="stop publishing a request (submissions are still stored)")
+    pstop.add_argument("request_id")
+    pstop.add_argument("--resume", action="store_true", help="publish again, starting with what is pending")
+    prs = sub.add_parser("publish-reset", help="clear a flagged or deleted note (or a reader's reply): the next write replaces it")
+    prs.add_argument("request_id")
+    prs.add_argument("key", help="the key publish-status shows, e.g. note:A1")
+    prs.add_argument("--reader", default=None, help="the reader whose reply it is")
+    prun = sub.add_parser("publish-run", help="publish every pending submission now, in the foreground")
+    prun.add_argument("request_id", nargs="?", default=None)
     a = p.parse_args(argv)
     root = Path(a.data_dir) if a.data_dir else default_data_dir()
 
@@ -107,11 +127,45 @@ def main(argv: list[str] | None = None) -> int:
                     _out(out)  # what failed, and nothing set up
                     return 1
             out["setup"] = setup_request(root, revs[-1]["request"], a.target, target, recreate=a.recreate)
+            # Copies that failed or were partial (all of them, after --recreate) are now due again
+            # (a new generation): the reader app's resumer makes them within a minute.
         except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
             p.error(str(e))
         _out(out)
         return 0
+    if a.cmd.startswith("publish-"):
+        return _publish_command(p, a, root)
     return 2
+
+
+def _publish_command(p: argparse.ArgumentParser, a: argparse.Namespace, root: Path) -> int:
+    """The owner's publishing controls (the owner page offers the same)."""
+    from .publish import GitHubError, NotReady, load_targets
+    from .submit import Publishing
+
+    if not valid_id(a.request_id or "x" * 8):
+        p.error("not a request id")
+    # Never public here: whether readers need approval is stored by the reader app (submit.py).
+    service = Publishing(root, load_targets(root, secret=load_secret(root)), spawn=lambda fn: fn())
+    try:
+        if a.cmd == "publish-status":
+            _out(service.overview(a.request_id))
+        elif a.cmd == "publish-approve":
+            _out(service.approve(a.request_id, a.reader, n=a.n, by="owner"))
+        elif a.cmd == "publish-stop":
+            _out({"stopped": service.set_stopped(a.request_id, not a.resume, by="owner")})
+        elif a.cmd == "publish-reset":
+            _out({"key": a.key, "reset": service.reset(a.request_id, a.key, reader=a.reader)})
+        elif a.cmd == "publish-run":
+            if a.request_id:
+                for reader in service.readers(a.request_id):
+                    service.run(a.request_id, reader)
+                _out(service.overview(a.request_id))
+            else:
+                _out({"started": service.resume_all()})
+    except (NotReady, GitHubError, ValueError, OSError, ImportError) as e:
+        p.error(str(e))
+    return 0
 
 
 if __name__ == "__main__":

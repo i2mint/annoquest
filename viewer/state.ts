@@ -8,7 +8,7 @@ import type { ReaderLog } from '../src/events';
 import { PRIORITIES, type Answer, type Extra, type Item, type Mode, type Priority, type Reader, type Request, type Responses } from '../src/spec';
 import { resolveResponseType } from '../src/presets';
 import { itemHash } from '../src/request';
-import type { SinkState } from './persist';
+import type { PublishState, SinkState } from './persist';
 import { catalogues, DEFAULT_LANG, pickLang, type Lang, type Messages } from './i18n';
 
 export type View = 'intro' | 'item' | 'pause' | 'done';
@@ -43,6 +43,9 @@ export interface ViewerState {
   setGroup(group: { name: string; logs: ReaderLog[] } | null): void;
   /** Mark a comment (own, or in a review group another reader's) resolved or open again. */
   resolve(extraId: string, resolved: boolean): void;
+  /** Submitting, when the sender bound the request to a publish target: where it copies to and this reader's state; null otherwise. */
+  publish: PublishState | null;
+  setPublish(p: PublishState | null): void;
   /** The language the viewer speaks (see `i18n.ts` for how it is picked). */
   lang: Lang;
   /** What it was picked from: the link's `lang=` and the browser's languages; the page's comes later, when it loads. */
@@ -101,6 +104,8 @@ export const useViewer = create<ViewerState>()(
         s.responses.resolutions = { ...(s.responses.resolutions ?? {}), [extraId]: { resolved, at } };
         s.responses.updatedAt = at;
       }),
+    publish: null,
+    setPublish: (p) => set((s) => void (s.publish = p as typeof s.publish)),
     lang: DEFAULT_LANG,
     langFrom: { browser: [] },
     initLang: (from) =>

@@ -15,7 +15,7 @@ import { createLocalStorageProvider } from '@zodal/store-localstorage';
 import { mergeResponses } from '../src/collect';
 import { foldBatches, parseBatches, type ReaderLog } from '../src/events';
 import { newId } from '../src/request';
-import type { Event, EventBatch, EventInput, Person, Request, Responses } from '../src/spec';
+import type { Answer, Event, EventBatch, EventInput, Person, Request, Responses } from '../src/spec';
 import { messages } from './state';
 
 export { mergeResponses };
@@ -54,6 +54,23 @@ export type SinkState =
   | { kind: 'auth' }
   | { kind: 'error'; message: string };
 
+/** Where a request's submissions are copied, and how this reader's latest copy is going (the server's `submit.Publishing.status`). */
+export interface PublishState {
+  /** The place, as the owner configured it (for a GitHub Discussion, `owner/repo`). */
+  where?: string;
+  kind?: string;
+  state: 'none' | 'waiting-approval' | 'paused' | 'queued' | 'publishing' | 'retrying' | 'done' | 'failed';
+  /** Why it failed or is retried: a reason code (`setup`, `refused`, `server`, `unavailable`), never the server's text. */
+  why?: string;
+  /** Items not copied, with a reason code (the copy is otherwise done). */
+  problems?: Record<string, string>;
+  submitted?: { n: number; at: string; name: string; answers: Record<string, Pick<Answer, 'value' | 'comment'>> };
+  /** The request names this (signed-in) reader: the name they type is not the one used. */
+  nameFixed?: boolean;
+}
+
+export type SubmitResult = { ok: true; state: PublishState } | { ok: false; status: number; message: string };
+
 export interface HttpSink {
   /** Who the server says the reader is (null when it does not say). */
   whoami(): Promise<string | null>;
@@ -70,6 +87,11 @@ export interface HttpSink {
   /** Queue events; they are sent shortly. `quiet` ones (page views, beats) do not change the save state. */
   push(events: EventInput[], opts?: { quiet?: boolean }): void;
   flush(opts?: { keepalive?: boolean }): Promise<void>;
+  /** Submitting (a publish target the owner bound, ADR 0001): this reader's state; undefined when the request is not bound. */
+  /** The reader's Submit state; `null` when the request is not bound (404), `undefined` when the server could not be asked. */
+  publishState(): Promise<PublishState | null | undefined>;
+  /** Send every waiting event, then submit these answers (what the reader sees) under `name`. */
+  submit(answers: Record<string, Answer>, name: string | undefined): Promise<SubmitResult>;
   dispose(): void;
 }
 
@@ -113,6 +135,8 @@ export function createHttpSink(
   let backoff = 0;
   let inFlight: Promise<void> | null = null;
   let authBlocked = false;
+  /** The id of the last event queued in this page: a submission names it, so the server can wait until it is stored. */
+  let lastId: string | null = null;
 
   // The outbox: every event not yet stored by the server, kept across reloads.
   const boxKey = `annoquest:outbox:${requestId}:${device}`;
@@ -311,7 +335,11 @@ export function createHttpSink(
     push(events, { quiet } = {}) {
       if (!events.length) return;
       const now = new Date().toISOString();
-      for (const e of events) outbox.push({ reader: who.reader, person: who.person, event: { ...e, id: newId(9), session, seq: seq++, at: e.at ?? now } as Event });
+      for (const e of events) {
+        const event = { ...e, id: newId(9), session, seq: seq++, at: e.at ?? now } as Event;
+        outbox.push({ reader: who.reader, person: who.person, event });
+        lastId = event.id;
+      }
       keep();
       if (authBlocked) return;
       const isQuiet = quiet ?? events.every((e) => QUIET.has(e.type));
@@ -324,6 +352,36 @@ export function createHttpSink(
       }
     },
     flush,
+    async publishState() {
+      try {
+        const res = await fetch(at(`/requests/${encodeURIComponent(requestId)}/publish/mine?device=${encodeURIComponent(device)}`), {
+          headers: { Accept: 'application/json' },
+          credentials: 'same-origin',
+        });
+        if (res.status === 404) return null;
+        return res.ok ? ((await res.json()) as PublishState) : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async submit(answers, name) {
+      await flush();
+      if (outbox.length) return { ok: false, status: 0, message: messages().submitStillSending };
+      try {
+        const res = await fetch(at(`/requests/${encodeURIComponent(requestId)}/publish`), {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ device, name, answers, lastEvent: lastId }),
+          credentials: 'same-origin',
+        });
+        const json = res.headers.get('content-type')?.includes('json') ? await res.json().catch(() => null) : null;
+        if (res.ok && json?.state) return { ok: true, state: json as PublishState };
+        if (res.status === 401) onState({ kind: 'auth' });
+        return { ok: false, status: res.status, message: messages().submitRefused(String(json?.detail ?? res.status)) };
+      } catch {
+        return { ok: false, status: 0, message: messages().submitOffline };
+      }
+    },
     dispose() {
       clearTimeout(timer);
       removeEventListener('pagehide', onPageHide);

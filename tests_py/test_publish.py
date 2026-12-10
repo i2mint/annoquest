@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 from fake_github import FakeGitHub
 
@@ -20,6 +22,12 @@ from annoquest_server.publish import (
 SECRET = b"s" * 32
 RID = "rq-0123456789abcdef"
 KTAG = tag(SECRET, "reader", RID, "d-reader1")
+
+
+def rk(journal, item, k=KTAG):
+    """A reply's journal key: it names the Discussion (the live one, as the journal holds it)."""
+    d = journal.state()["discussion"]["node"]
+    return f"reply:{hashlib.sha256(d.encode()).hexdigest()[:8]}:{k}:{item}"
 
 
 def request(*items, rid=RID, title="A report"):
@@ -162,7 +170,7 @@ def test_publish_needs_setup(target, journal):
 def test_publish_replies_under_each_note_and_sums_up_answers_without_text(gh, target, journal):
     d = target.setup(request(), journal=journal)["discussion"]
     report = target.publish(job({"A1": ans("I agree"), "A2": ans(value="agree"), "A3": ans("Needs a source", value="discuss")}), journal=journal)
-    assert sorted(report["created"]) == sorted([f"reply:{KTAG}:A1", f"reply:{KTAG}:A3", f"reply:{KTAG}:{SUMMARY_ITEM}"])
+    assert sorted(report["created"]) == sorted([rk(journal, "A1"), rk(journal, "A3"), rk(journal, SUMMARY_ITEM)])
     tops = {read_marker(c["body"])["i"]: c for c in gh.tops(d)}
     (r1,) = gh.replies(tops["A1"]["id"])
     assert r1["body"].startswith("**Ana** (via annoquest)") and "I agree" in r1["body"]
@@ -178,7 +186,7 @@ def test_a_second_submit_updates_changed_replies_deletes_withdrawn_ones_and_leav
     target.publish(job({"A1": ans("first"), "A2": ans("keep"), "A3": ans("drop me")}), journal=journal)
     writes = len(gh.writes)
     report = target.publish(job({"A1": ans("second", rev=1), "A2": ans("keep")}), journal=journal)
-    assert report["updated"] == [f"reply:{KTAG}:A1"] and report["deleted"] == ["A3"] and not report["created"]
+    assert report["updated"] == [rk(journal, "A1")] and report["deleted"] == ["A3"] and not report["created"]
     assert len(gh.writes) == writes + 2
     live = [c["body"] for c in gh.comments.values() if not c["deleted"] and c["parent"]]
     assert any("second" in b for b in live) and not any("drop me" in b for b in live)
@@ -198,12 +206,12 @@ def test_a_reply_edited_or_deleted_on_github_is_left_alone(gh, target, journal):
     target.publish(job({"A1": ans("one"), "A2": ans("two")}), journal=journal)
     k = tag(SECRET, "reader", RID, "d-reader1")
     st = journal.state()
-    gh.by_human(st[f"reply:{k}:A1"]["node"], body="moderated by the owner")
-    gh.by_human(st[f"reply:{k}:A2"]["node"], delete=True)
+    gh.by_human(st[rk(journal, "A1", k)]["node"], body="moderated by the owner")
+    gh.by_human(st[rk(journal, "A2", k)]["node"], delete=True)
     n = len(gh.comments)
     report = target.publish(job({"A1": ans("one, edited", rev=1), "A2": ans("two, edited", rev=1)}), journal=journal)
-    assert sorted(report["flagged"]) == [f"reply:{k}:A1", f"reply:{k}:A2"]
-    assert gh.comments[st[f"reply:{k}:A1"]["node"]]["body"] == "moderated by the owner"
+    assert sorted(report["flagged"]) == [rk(journal, "A1", k), rk(journal, "A2", k)]
+    assert gh.comments[st[rk(journal, "A1", k)]["node"]]["body"] == "moderated by the owner"
     assert len(gh.comments) == n  # nothing recreated
     target.publish(job({"A1": ans("again", rev=2), "A2": ans("again", rev=2)}), journal=journal)
     assert len(gh.comments) == n
@@ -420,14 +428,14 @@ def test_a_crash_after_an_update_does_not_flag_our_own_comment(gh, target, journ
 
     target.setup(request(), journal=journal)
     target.publish(job({"A1": ans("first")}), journal=journal)
-    s = journal.state()[f"reply:{KTAG}:A1"]
+    s = journal.state()[rk(journal, "A1")]
     new = reply_body("Ana", "second", rtag=tag(SECRET, "request", RID), item="A1", ktag=KTAG)
     from annoquest_server.publish import _hash
 
-    journal.append({"op": "intent", "key": f"reply:{KTAG}:A1", "node": s["node"], "hash": _hash(new)})
+    journal.append({"op": "intent", "key": rk(journal, "A1"), "node": s["node"], "hash": _hash(new)})
     gh(None, M_UPDATE_COMMENT, {"id": s["node"], "body": new})  # the update happened; the process died before "done"
     report = target.publish(job({"A1": ans("second")}), journal=journal)
-    assert not report["flagged"] and journal.state()[f"reply:{KTAG}:A1"]["op"] == "done"
+    assert not report["flagged"] and journal.state()[rk(journal, "A1")]["op"] == "done"
 
 
 def test_a_failed_update_keeps_the_node_so_a_later_withdrawal_still_deletes(gh, target, journal):
@@ -435,7 +443,7 @@ def test_a_failed_update_keeps_the_node_so_a_later_withdrawal_still_deletes(gh, 
     target.publish(job({"A1": ans("first")}), journal=journal)
     gh.fail = [("UpdateComment", "fail")]
     assert target.publish(job({"A1": ans("second")}), journal=journal)["failed"] == ["A1"]
-    assert journal.state()[f"reply:{KTAG}:A1"]["node"]
+    assert journal.state()[rk(journal, "A1")]["node"]
     report = target.publish(job({}), journal=journal)
     assert report["deleted"] == ["A1"] and not gh.replies(journal.state()["note:A1"]["node"])
 
@@ -443,7 +451,7 @@ def test_a_failed_update_keeps_the_node_so_a_later_withdrawal_still_deletes(gh, 
 def test_answer_keys_are_untrusted(gh, target, journal):
     target.setup(request(), journal=journal)
     report = target.publish(job({SUMMARY_ITEM: ans("x"), "nope": ans("y"), "A1": "not a dict", "A2": ans("ok")}), journal=journal)
-    assert report["created"] == [f"reply:{KTAG}:A2"] and not report["failed"]
+    assert report["created"] == [rk(journal, "A2")] and not report["failed"]
     with pytest.raises(ValueError):
         target.setup(request(note(SUMMARY_ITEM, "clash")), journal=Journal(journal.root.parent / "other"))
 
@@ -573,13 +581,13 @@ def test_a_discussion_deleted_on_github_stops_everything_until_the_owner_recreat
         target.publish(job({"A1": ans("hi")}), journal=journal)
     d2 = target.setup(request(), journal=journal, recreate=True)["discussion"]
     assert d2 != d and len(gh.tops(d2)) == 4
-    assert target.publish(job({"A1": ans("hi")}), journal=journal)["created"] == [f"reply:{KTAG}:A1"]
+    assert target.publish(job({"A1": ans("hi")}), journal=journal)["created"] == [rk(journal, "A1")]
 
 
 def test_a_duplicate_that_cannot_be_deleted_is_reported_not_raised(gh, target, journal):
     d = target.setup(request(), journal=journal)["discussion"]
     target.publish(job({"A1": ans("hi")}), journal=journal)
-    mine = gh.comments[journal.state()[f"reply:{KTAG}:A1"]["node"]]
+    mine = gh.comments[journal.state()[rk(journal, "A1")]["node"]]
     gh._AddComment({"discussion": d, "body": mine["body"], "replyTo": mine["parent"]})
     gh.fail = [("DeleteComment", "fail")]
     report = target.publish(job({"A1": ans("hi")}), journal=journal)

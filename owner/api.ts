@@ -31,6 +31,40 @@ async function call(path: string, init?: RequestInit): Promise<unknown> {
   return body;
 }
 
+/** A request's publishing (`submit.Publishing.overview`): the stop switch, each reader's copy, what is flagged. */
+export const PublishOverview = z.object({
+  bound: z.boolean(),
+  configured: z.boolean().optional(),
+  target: z.string().nullish(),
+  kind: z.string().nullish(),
+  where: z.string().nullish(),
+  stopped: z.boolean().optional(),
+  public: z.boolean().optional(),
+  /** The Discussion's own notes that are flagged, gone or failed, by key (`note:A1`): why. */
+  notes: z.record(z.string(), z.string()).optional(),
+  readers: z
+    .array(
+      z.object({
+        reader: z.string(),
+        name: z.string().nullish(),
+        n: z.number().nullish(),
+        at: z.string().nullish(),
+        /** What the reader submitted, by item: shown so an approval is informed. */
+        answers: z.record(z.string(), z.object({ value: z.unknown().optional(), comment: z.string().optional() }).passthrough()).default({}),
+        state: z.string(),
+        why: z.string().nullish(),
+        problems: z.record(z.string(), z.string()).default({}),
+        approved: z.boolean(),
+        flagged: z.record(z.string(), z.string()).default({}),
+      }),
+    )
+    .optional(),
+  reset: z.string().optional(),
+});
+export type PublishOverview = z.infer<typeof PublishOverview>;
+
+export type PublishAction = { action: 'approve'; reader: string; n?: number } | { action: 'stop' } | { action: 'resume' } | { action: 'reset'; key: string; reader?: string };
+
 export const api = {
   config: async () => z.object({ viewer: z.string().nullish() }).parse(await call('/config')),
   requests: async () => z.object({ requests: z.array(RequestSummary) }).parse(await call('/requests')).requests,
@@ -40,4 +74,8 @@ export const api = {
     z.object({ link: z.string() }).parse(await call('/links', { method: 'POST', body: JSON.stringify({ url, reader: reader || undefined, group: group || undefined }) })).link,
   /** Mark a reader's comment resolved (or open again): the review group's readers see it. */
   resolve: async (id: string, extra: string, resolved: boolean) => call(`/requests/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: JSON.stringify({ extra, resolved }) }),
+  /** Where Submit copies this request's answers, and how each reader's copy is going. */
+  publish: async (id: string) => PublishOverview.parse(await call(`/requests/${encodeURIComponent(id)}/publish`)),
+  /** Approve a reader, stop or resume publishing, or clear a flag; answers the new overview. */
+  publishAction: async (id: string, body: PublishAction) => PublishOverview.parse(await call(`/requests/${encodeURIComponent(id)}/publish`, { method: 'POST', body: JSON.stringify(body) })),
 };

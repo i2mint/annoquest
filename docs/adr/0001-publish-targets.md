@@ -66,6 +66,8 @@ class Target(Protocol):
 - `mk_app(targets=None)` maps **target names** to targets, which the server's operator configures. The default is none: Submit then records the reader's `finish`, and the server's store is the only target, as today.
 - **The request never chooses its target.** The owner binds one with `python -m annoquest_server publish-setup <request id> --target <name>`. That command also checks the repository's visibility, reconciles the Discussion and its note comments, and writes the binding to the store. A request with no binding has no Submit button, and its submit endpoint answers 404. A client in gateway mode who can register a request, a content-link holder in public mode, and a later revision all have no say in where anything is posted.
 - `Journal` is an append-only writer, injected and called before and after every GitHub write: first the intent, then the result with the node id. The state of a job is a fold of its journal. It lives in files under `publish/<request id>/`, write-once like the rest of the store.
+  - The request's journal (the Discussion and its notes) is named by the target and the place it writes to (`Target.place()`: for GitHub, the repository's node id, which a rename or a transfer keeps). Each reader has a journal of their own under it that also reads the request's, so one reader's writes are never read for another's.
+  - A reply's key names its Discussion, so after `--recreate` a reader's replies in the deleted one are not theirs to keep, and their next submit posts them again.
 - The GitHub target's keyword seams:
   - `graphql`: by default a POST to `api.github.com/graphql` with the standard library; the alternative is the in-memory fake the tests use;
   - `token`: by default an installation token minted from the App's credentials; the alternative is a fixed token, for tests only (a personal token would be option C);
@@ -86,10 +88,10 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - The Discussion and each comment are journalled as an intent before the call and as a node id after it.
   - To recover from a crash or an ambiguous answer (a timeout or a 5xx after GitHub may have written), the target lists the container rather than searching, because search lags. For a lost Discussion it lists `repository.discussions(categoryId, orderBy: CREATED_AT DESC)`; for a lost comment it lists the Discussion's comments. It matches the bot's own markers, and it looks before every create, so a lost journal never duplicates. After an ambiguous create it waits and lists twice before giving up. A dedupe pass deletes the bot's own duplicates of a marker, keeping the journal's node (else the oldest), and never deletes a duplicate that already has replies.
   - The Discussion's body is fixed text and is never edited; its title carries the request's title. A new title in a later revision changes nothing on GitHub.
-- **Submit** (a button in the viewer, shown when the request is bound):
+- **Submit** (a button on the viewer's last screen, shown when the request is bound; built in `annoquest_server.submit` and `viewer/submit.tsx`):
   - The viewer flushes its outbox first, then sends its folded answers, as the reader sees them, together with the id of the last event it sent. The server answers 409 ("still sending") until it has stored that event. It then writes the submission write-once: this is what the reader chose to send, and nothing is re-derived in Python, so the TypeScript fold stays the only fold.
   - A reader can submit only for their own key: their device id or their sign-in, as for events.
-  - Publishing runs in the background, so the reader can close the tab.
+  - Publishing runs in the background, so the reader can close the tab. A run that GitHub stops (an outage, a rate limit, or a pacer wait longer than two minutes) is journalled as stopped and resumed by the next worker; the app looks for such work at start and every minute.
   - **One publisher per (request, reader)**: a lease taken with `fcntl.flock`, which the OS releases when a process dies. Submissions are numbered. A publisher publishes the latest one and stops, so a double click, two tabs, or several workers resuming at startup cannot race. Any worker that wins the lease resumes pending work.
   - Only answers with text become replies, each under its note's comment. Ticks and choices without text go in one summary reply per reader under the Discussion's first comment. This keeps the comment count, and the notifications, near the number of things actually said.
   - The viewer shows the state: submitted, publishing, on GitHub, or not on GitHub yet, with the reason.
@@ -110,12 +112,15 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
   - GitHub's secondary limits are 80 content creations a minute and 500 an hour. GraphQL can report them in `errors` on an HTTP 200, and with no `retry-after` the wait is at least a minute [10][11].
   - annoquest budgets well below that: by default 20 writes a minute and 300 an hour, one token bucket shared across processes under a file lock, with a fair share per request.
   - Per request: a cap on submissions per reader per hour and on replies per reader, and a switch the owner turns to stop publishing.
-  - In public mode, a new reader's first submission waits for the owner's approval on the owner page. A leaked link can then fill annoquest's store, as it can today, but it cannot post through the owner's App.
+  - In public mode, a new reader's first submission waits for the owner's approval on the owner page, which shows what the reader wrote. A leaked link can then fill annoquest's store, as it can today, but it cannot post through the owner's App.
+  - That a request needs approval is stored with it (by the public reader app, at the first submission), so the owner app, the CLI or a resumer configured differently cannot publish an unapproved reader. An approval holds for the name the reader submitted under: a new name waits for a new one. The owner approves the submission they looked at; a newer one arriving meanwhile refuses the approval.
+  - The stop switch is checked before every write, so a run in progress stops at its next write.
   - Worked budget: 50 notes cost 51 writes once at setup. A reader who comments on 10 notes costs 10 to 11 writes. That is about 25 such readers an hour within the default budget.
 - **Failure**:
-  - Only network errors, 5xx and rate-limit errors are retried, with backoff and a cap. Pending jobs resume when a worker restarts.
+  - Only network errors, 5xx, rate-limit and token errors (a token refused twice in a row fails), and unexpected errors, are retried: the run stops and is resumed later, after a wait that doubles from a minute up to an hour, by at most a few workers per process. Pending jobs resume when a worker restarts.
+  - A reader is told a reason code (`setup`, `refused`, `unavailable`, `server`), never GitHub's or the server's own text, which the owner sees.
   - A validation error, NOT_FOUND, FORBIDDEN, a locked Discussion or an oversized body fails that one write. The failure is recorded with its reason, and the job carries on with the rest.
-  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only the owner's `publish-setup --recreate` makes a new one (readers' replies return when they submit again).
+  - A deleted Discussion or an uninstalled App (the token mint answers 404) fails the job. The reader is told, the owner page shows it, and only the owner's `publish-setup --recreate` makes a new one. Every setup, recreate and reset starts a new *generation*, and each run records the one it started in: a copy that failed or was partial before a newer generation is due again (every copy, after a recreate), so replies return within a minute, with no race against a run in progress. A reader who submits the same answers again after a failure asks for the copy again (counted in the hourly limit). A reply someone changed on GitHub is reported as such and is not retried: only the owner's reset clears it.
   - In every case the reader's answers are already in annoquest's store and on their device, so a GitHub failure can delay the copy but never lose what was written.
 - **Privacy**:
   - The repository is the operator's choice, made once per target and bound per request by the owner.
@@ -126,11 +131,31 @@ The request is a guided request whose items are the notes (`A1`…`A23`, each wi
 
 Case 2 stays a design until case 1 has run on a real document. It is the same target, with each highlight sent as a top-level comment carrying its W3C selector (quote, prefix, suffix) in the marker.
 
+## Transfer
+
+A bound repository, or the App, may later move to another owner, typically from a personal account to an organization. What survives, as checked on 2026-12-10 against GitHub's documentation (marked "likely" where GitHub does not say, so the live steps below verify it):
+
+- **The repository**: its id and node id survive a transfer (confirmed for the numeric id; likely for the node id, which is built from it). Its discussions move with it, with the same numbers, node ids and categories (likely), and old URLs redirect (confirmed). A redirect is lost if a repository with the old name is created at the old owner.
+- **The App**: a private App can only be installed on the account that owns it, so once the repository belongs to an organization, an App still owned by the person cannot reach it. The App is transferred to the organization (an organization owner approves) and installed there, on that repository only: a new installation, with a new id. Its App id, slug and bot user survive the transfer (likely), so the comments it wrote are still its own to update and delete.
+- **annoquest**: the binding names the target, and the journals are named by the repository's node id, so neither changes. The installation is looked up from the repository when a process first mints a token, and again after a mint is refused, so it needs no configuration; but a running app keeps the repository name it read from `targets.json`, so the apps are restarted after that file changes.
+
+What has to be redone, in this order:
+
+1. `publish-stop <id>` for each bound request (submissions are still stored; a run in progress stops at its next write). Wait until `publish-status <id>` shows no reader `publishing`: a run that loses access mid-way would record its notes as deleted.
+2. Transfer the repository; the new owner accepts.
+3. Transfer the App; an owner of the receiving organization approves. Install it on the organization, for that repository only.
+4. The new owner generates a private key. Replace `ANNOQUEST_GITHUB_PRIVATE_KEY_B64` in the server's environment.
+5. In `targets.json`, set `repo` to the new `owner/name` (and `app`, if the slug changed). Then restart both apps (the reader app and the owner app), and only then revoke the old key.
+6. `publish-setup <id> --target <name> --check`: a new live check for the new name and installation, then a reconcile that should write nothing.
+7. `publish-stop <id> --resume`, then `publish-status <id>`: no failures. The next submit that changes a reply checks that the App can still edit its old comments.
+
+If the App cannot be transferred and a new one is registered instead, its bot is a different author, and the old comments are no longer the target's own. Give the target a new name in `targets.json` (a new journal), bind new requests to it, and leave the old Discussion as a record.
+
 ## Consequences
 
 - New server state: bindings, submissions and journals, as write-once files under `publish/`, folded like the event log. The sink, the event log and the request schema do not change.
 - New HTTP endpoints: `POST /requests/{id}/publish` (submit) and `GET /requests/{id}/publish/mine` (state). The viewer gets a Submit control and a state line. The owner page gets approval and a stop switch.
-- New owner commands: `publish-setup <id> --target <name> [--check]` and `publish-stop <id>`.
+- New owner commands: `publish-setup <id> --target <name> [--check] [--recreate]`, `publish-status`, `publish-approve`, `publish-stop [--resume]`, `publish-reset` and `publish-run`.
 - One optional extra, `annoquest-server[github]`, for signing the App's JWT.
 - **What only the owner can do**: register the GitHub App (Discussions read and write, no OAuth), install it on the target repository, and put its id, private key and installation id in the server's environment. That is a manual task. The code and its tests need none of it, because the GitHub target is tested against an in-memory fake of the GraphQL API. Turning publishing on needs the live check, which needs the App.
 - The GraphQL client for discussions is an extraction candidate. correspond's GitHub channel already writes discussions, through the `gh` command, which a server cannot rely on.

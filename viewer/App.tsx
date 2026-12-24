@@ -24,6 +24,7 @@ import { mergeResponses, readerMarkdown } from '../src/collect';
 import { adoptDevice, forgetDevice, resumeLink } from './device';
 import { MoreInfo, aboutFacts } from './about';
 import { SubmitPanel } from './submit';
+import { select, type Selected } from './selection';
 const TONE_CLASS: Record<Option['tone'], string> = { positive: 'tone-pos', neutral: 'tone-neu', attention: 'tone-att', blocking: 'tone-blk' };
 
 // ---------------------------------------------------------------------------
@@ -92,8 +93,8 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   /** Bumped when a document's placements change (a remote page answered, a live page re-rendered). */
   const [placed, setPlaced] = useState(0);
   const keptNew = kept.find((d): d is Extract<DraftValue, { kind: 'new' }> => d.kind === 'new');
-  const [selection, setSelection] = useState<{ doc: string; target: Target; text: string } | null>(
-    keptNew ? { doc: keptNew.doc, target: keptNew.target, text: keptNew.text } : null,
+  const [selection, setSelection] = useState<Selected | null>(
+    keptNew ? { doc: keptNew.doc, target: keptNew.target, text: keptNew.text, url: keptNew.url, open: true, restored: keptNew.comment } : null,
   );
 
   const currentItem = items.find((i) => i.id === current) ?? null;
@@ -156,7 +157,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   latest.current = { itemIds: new Set(items.map((i) => i.id)), tracker };
   const eventsFor = useCallback(
     (docId: string): Omit<SurfaceEvents, 'onPage'> => ({
-      onSelection: (s) => setSelection(s ? { doc: docId, ...s } : null),
+      onSelection: (s) => setSelection((now) => select(now, s && { doc: docId, url: useViewer.getState().pages[docId]?.url, ...s })),
       // An item's passage: go to that item. A comment's highlight: open that comment, to read or edit it.
       onPick: ({ item, extra }) => (item && latest.current.itemIds.has(item) ? go(item) : extra ? setFocused(extra) : undefined),
       onChange: () => setPlaced((n) => n + 1),
@@ -187,7 +188,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   }, [view, current]);
 
   const selectionBox = request.allowExtra && selection && (freeform || view !== 'intro') && (
-    <SelectionBox selection={selection} url={keptNew?.url ?? pages[selection.doc]?.url} restored={keptNew?.comment} onDone={() => setSelection(null)} />
+    <SelectionBox selection={selection} onOpen={() => setSelection((now) => now && { ...now, open: true })} onDone={() => setSelection(null)} />
   );
   return (
     <div className={`layout${freeform ? ' freeform' : ''}`}>
@@ -819,9 +820,9 @@ function toneOf(i: Item, request: Request, r: ViewerState['responses']): Option[
 
 // ---------------------------------------------------------------------------
 
-function SelectionBox({ selection, url, restored, onDone }: { selection: { doc: string; target: Target; text: string }; url?: string; restored?: string; onDone: () => void }) {
+function SelectionBox({ selection, onOpen, onDone }: { selection: Selected; onOpen: () => void; onDone: () => void }) {
+  const { url, open, restored } = selection;
   const [text, setText] = useState(restored ?? '');
-  const [open, setOpen] = useState(!!restored);
   const { addExtra } = useViewer.getState();
   const t = useT();
   // Keep what is typed, as it is typed; it is cleared when the comment is saved or cancelled.
@@ -839,7 +840,7 @@ function SelectionBox({ selection, url, restored, onDone }: { selection: { doc: 
           {t.selected} “{selection.text.slice(0, 80)}
           {selection.text.length > 80 ? '…' : ''}”
         </p>
-        <button onClick={() => setOpen(true)}>{t.commentOnThis}</button>
+        <button onClick={onOpen}>{t.commentOnThis}</button>
       </div>
     );
   return (

@@ -46,7 +46,7 @@ With `--group team`, every link made for that group shares one discussion: its r
 
 The viewer speaks English or French (more languages are one catalogue each, in `viewer/i18n.ts`). It takes the link's `lang=` (`--lang fr`), else the page's `<html lang>`, else the reader's browser languages. Only its own words are translated: what you wrote in a request is shown as written, except the content link's default instructions, which are also the notice that reading is recorded and are shown in the reader's language with the same meaning.
 
-Every change is an **event** (a comment added, edited or removed, an answer, a page view, a heartbeat while the page is visible), sent in small batches as it happens and kept in an outbox until the server has it. The final state is a pure fold of the events, so the server's log alone rebuilds it, edits included:
+Every change is an **event** (a comment added, edited or removed, an answer, a page view, a heartbeat while the page is visible), sent in small batches as it happens and kept in an outbox until the server has it (of an answer still waiting there, only its latest state is sent). The final state is a pure fold of the events, so the server's log alone rebuilds it, edits included:
 
 ```bash
 python -m annoquest_server events <request id> > events.json     # on the server

@@ -24,7 +24,7 @@ import { mergeResponses, readerMarkdown } from '../src/collect';
 import { adoptDevice, forgetDevice, resumeLink } from './device';
 import { MoreInfo, aboutFacts } from './about';
 import { SubmitPanel } from './submit';
-import { select, type Selected } from './selection';
+import { closed, select, type Selected } from './selection';
 const TONE_CLASS: Record<Option['tone'], string> = { positive: 'tone-pos', neutral: 'tone-neu', attention: 'tone-att', blocking: 'tone-blk' };
 
 // ---------------------------------------------------------------------------
@@ -188,7 +188,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   }, [view, current]);
 
   const selectionBox = request.allowExtra && selection && (freeform || view !== 'intro') && (
-    <SelectionBox selection={selection} onOpen={() => setSelection((now) => now && { ...now, open: true })} onDone={() => setSelection(null)} />
+    <SelectionBox selection={selection} onOpen={() => setSelection((now) => now && { ...now, open: true })} onDone={() => setSelection((now) => closed(now, (doc) => useViewer.getState().pages[doc]?.url))} />
   );
   return (
     <div className={`layout${freeform ? ' freeform' : ''}`}>
@@ -831,6 +831,7 @@ function SelectionBox({ selection, onOpen, onDone }: { selection: Selected; onOp
   }, [open, text, selection]);
   const done = () => {
     drafts()?.set('new', null);
+    setText(''); // the box may stay, for another passage
     onDone();
   };
   if (!open)

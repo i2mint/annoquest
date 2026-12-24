@@ -69,11 +69,22 @@ describe.skipIf(!haveViewer)('the box of a new comment', () => {
     expect(await box(page).textContent()).toContain('The first passage');
     expect(await box(page).locator('textarea').inputValue()).toBe('half a thought');
 
+    // Saved: what was selected meanwhile is still selected in the page, and is offered, with an empty box.
     await box(page).locator('button.primary').click();
-    await expect.poll(() => box(page).count()).toBe(0);
-    await selectIn(page);
-    await selectIn(page, 'b');
     await expect.poll(() => box(page).textContent()).toContain('Another passage');
+    expect(await box(page).locator('textarea').count()).toBe(0);
+    await box(page).getByRole('button').click();
+    expect(await box(page).locator('textarea').inputValue()).toBe('');
+    // The same when it is cancelled, and nothing is offered when nothing is selected any more.
+    await selectIn(page, 'a');
+    await page.waitForTimeout(100);
+    await box(page).locator('button:not(.primary)').click();
+    await expect.poll(() => box(page).textContent()).toContain('The first passage');
+    await box(page).getByRole('button').click();
+    await selectIn(page);
+    await page.waitForTimeout(100);
+    await box(page).locator('button:not(.primary)').click();
+    await expect.poll(() => box(page).count()).toBe(0);
     await page.close();
   }, 60000);
 

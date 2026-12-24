@@ -35,6 +35,7 @@ export const en = {
   noRequest: 'This page has no request in it. Open the link you were sent.',
   linkMismatch: 'This link does not match the request registered under its id, so answers cannot be sent. Ask its sender for a fresh link.',
   serverRefused: (detail: string) => `Your answers are saved here, but the server refused them (${detail}).`,
+  tooLong: 'One of your comments is too long to be sent, counting the passage it is on. It is saved here: make it shorter, or put it on a shorter passage.',
   // Landmarks (screen readers)
   documentLabel: 'Document',
   guideLabel: 'Guide',
@@ -225,6 +226,7 @@ export const fr: Messages = {
   noRequest: "Cette page ne contient aucune demande. Ouvrez le lien que l'on vous a envoyé.",
   linkMismatch: "Ce lien ne correspond pas à la demande enregistrée sous son identifiant : les réponses ne peuvent donc pas être envoyées. Demandez un nouveau lien à son expéditeur.",
   serverRefused: (detail) => `Vos réponses sont enregistrées ici, mais le serveur les a refusées (${detail}).`,
+  tooLong: 'Un de vos commentaires est trop long pour être envoyé, avec le passage qu’il commente. Il est enregistré ici : raccourcissez-le, ou commentez un passage plus court.',
   documentLabel: 'Document',
   guideLabel: 'Guide',
   progressLabel: 'Progression',

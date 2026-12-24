@@ -9,6 +9,8 @@
  * hidden, retried with backoff, paused on 401 until the reader signs in
  * again). An event leaves the outbox only once the server has stored it, and a
  * resend is harmless (events have ids), so nothing is lost by closing the tab.
+ * One the server finds too large on its own is set aside, so that those after
+ * it go out; it stays in the outbox, is said, and is tried again at the next visit.
  */
 import type { DataProvider } from '@zodal/store';
 import { createLocalStorageProvider } from '@zodal/store-localstorage';
@@ -99,7 +101,12 @@ const JSON_HEADERS = { Accept: 'application/json', 'Content-Type': 'application/
 /** Events per post, and their size in bytes: the server refuses a post above 256 KB (`MAX_EVENTS_BYTES`). */
 const BATCH = 100;
 const BATCH_BYTES = 200_000;
+/** Browsers refuse a `keepalive` post above 64 KB, which is all that is sent when the page closes; the events leave room for the rest of the body. */
+const KEEPALIVE_BYTES = 60_000;
+const KEEPALIVE_BATCH_BYTES = 55_000;
 const byteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+/** The comment an event gives or deletes. */
+const commentOf = (e: Event) => (e.type === 'extra' ? e.extra.id : e.type === 'remove' ? e.extra : undefined);
 const QUIET = new Set(['open', 'view', 'visibility', 'beat']);
 
 /** The sink a request asks for (seam 4): null for `local`. Add a sink kind here, nowhere else. */
@@ -158,7 +165,16 @@ export function createHttpSink(
       /* storage refused: the outbox lasts for this page load */
     }
   };
-  const loud = () => outbox.some((b) => !QUIET.has(b.event.type));
+  /** Ids of events the server finds too large, in this page load. */
+  const tooLarge = new Set<string>();
+  const waiting = () => outbox.filter((b) => !tooLarge.has(b.event.id));
+  const loud = () => waiting().some((b) => !QUIET.has(b.event.type));
+  /** Say that a comment is too long to be sent, if there is one. */
+  const sayTooLarge = () => {
+    if (!outbox.some((b) => tooLarge.has(b.event.id))) return false;
+    onState({ kind: 'error', message: messages().tooLong });
+    return true;
+  };
 
   const retry = (state: SinkState) => {
     backoff = Math.min(maxBackoff, backoff ? backoff * 2 : 5000);
@@ -168,15 +184,16 @@ export function createHttpSink(
   };
 
   /** The next post: the oldest events of one reader (a link opened under two names keeps them apart). */
-  const nextBatch = (): { batch: EventBatch; ids: Set<string> } | null => {
-    if (!outbox.length) return null;
-    const first = outbox[0]!;
+  const nextBatch = (keepalive: boolean): { batch: EventBatch; ids: Set<string> } | null => {
+    const [first] = waiting();
+    if (!first) return null;
+    const most = keepalive ? KEEPALIVE_BATCH_BYTES : BATCH_BYTES;
     const take: Boxed[] = [];
     let bytes = 0;
-    for (const b of outbox) {
+    for (const b of waiting()) {
       if (b.reader !== first.reader) continue;
       bytes += byteLength(b.event);
-      if (take.length && (take.length === BATCH || bytes > BATCH_BYTES)) break;
+      if (take.length && (take.length === BATCH || bytes > most)) break;
       take.push(b);
     }
     return {
@@ -203,14 +220,14 @@ export function createHttpSink(
       headers: JSON_HEADERS,
       body,
       credentials: 'same-origin',
-      // Browsers cap keepalive bodies at 64 KB; above that a normal request is the better bet.
-      keepalive: keepalive && body.length < 60000,
+      // Above what browsers take with keepalive, a normal request is the better bet.
+      keepalive: keepalive && new TextEncoder().encode(body).length <= KEEPALIVE_BYTES,
     });
   };
 
   const send = async (keepalive = false) => {
-    const next = nextBatch();
-    if (!next) return;
+    const next = nextBatch(keepalive);
+    if (!next) return void sayTooLarge();
     const wasLoud = next.batch.events.some((e) => !QUIET.has(e.type));
     if (wasLoud) onState({ kind: 'saving' });
     try {
@@ -223,6 +240,10 @@ export function createHttpSink(
         return;
       }
       if (res.status === 404) return retry({ kind: 'waiting' }); // not registered yet: keep trying, slowly
+      if (res.status === 413 && next.ids.size === 1) {
+        tooLarge.add(next.batch.events[0]!.id);
+        return send(keepalive);
+      }
       if (res.status >= 400 && res.status < 500) {
         onState({ kind: 'error', message: messages().serverRefused(String(json?.detail ?? res.status)) });
         return;
@@ -231,10 +252,11 @@ export function createHttpSink(
       stored(next.ids);
       backoff = 0;
       authBlocked = false;
-      if (outbox.length) {
+      if (waiting().length) {
         if (loud()) onState({ kind: 'pending' });
         return send(keepalive);
       }
+      if (sayTooLarge()) return;
       if (wasLoud) onState({ kind: 'sent', at: new Date().toISOString() });
     } catch (e) {
       retry({ kind: 'offline', retryIn: 0 });
@@ -256,14 +278,15 @@ export function createHttpSink(
   const lastChance = () => {
     clearTimeout(timer);
     timer = undefined;
-    const next = nextBatch();
+    const next = nextBatch(true);
     if (!next || authBlocked) return;
     void post(next.batch, true)
       .then(async (res) => {
         const json = res.headers.get('content-type')?.includes('json') ? await res.json().catch(() => null) : null;
         if (!res.ok || !json?.saved) throw new Error(String(res.status));
         stored(next.ids);
-        if (!outbox.length && next.batch.events.some((e) => !QUIET.has(e.type))) onState({ kind: 'sent', at: new Date().toISOString() });
+        if (waiting().length) void flush(); // the page is still there: the rest too
+        else if (!sayTooLarge() && next.batch.events.some((e) => !QUIET.has(e.type))) onState({ kind: 'sent', at: new Date().toISOString() });
       })
       .catch(() => {
         // Not stored after all: still in the outbox; the normal path retries (and sorts out why).
@@ -348,6 +371,9 @@ export function createHttpSink(
         const event = { ...e, id: newId(9), session, seq: seq++, at: e.at ?? now } as Event;
         // An answer event holds the whole answer, and typing makes one per key: only the last one is worth sending.
         if (event.type === 'answer') outbox = outbox.filter((b) => !(b.event.type === 'answer' && b.event.item === event.item && b.reader === who.reader));
+        // A comment too large to be sent was made shorter, or deleted.
+        const comment = commentOf(event);
+        if (comment) outbox = outbox.filter((b) => !(tooLarge.has(b.event.id) && commentOf(b.event) === comment && b.reader === who.reader));
         outbox.push({ reader: who.reader, person: who.person, event });
         lastId = event.id;
       }
@@ -377,7 +403,8 @@ export function createHttpSink(
     },
     async submit(answers, name) {
       await flush();
-      if (outbox.length) return { ok: false, status: 0, message: messages().submitStillSending };
+      if (waiting().length) return { ok: false, status: 0, message: messages().submitStillSending };
+      if (outbox.length) return { ok: false, status: 0, message: messages().tooLong };
       try {
         const res = await fetch(at(`/requests/${encodeURIComponent(requestId)}/publish`), {
           method: 'POST',

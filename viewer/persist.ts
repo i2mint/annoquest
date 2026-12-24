@@ -96,8 +96,10 @@ export interface HttpSink {
 }
 
 const JSON_HEADERS = { Accept: 'application/json', 'Content-Type': 'application/json' };
-/** Events per post: keeps each post far below the server's cap and the 64 KB keepalive limit. */
+/** Events per post, and their size in bytes: the server refuses a post above 256 KB (`MAX_EVENTS_BYTES`). */
 const BATCH = 100;
+const BATCH_BYTES = 200_000;
+const byteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 const QUIET = new Set(['open', 'view', 'visibility', 'beat']);
 
 /** The sink a request asks for (seam 4): null for `local`. Add a sink kind here, nowhere else. */
@@ -169,7 +171,14 @@ export function createHttpSink(
   const nextBatch = (): { batch: EventBatch; ids: Set<string> } | null => {
     if (!outbox.length) return null;
     const first = outbox[0]!;
-    const take = outbox.filter((b) => b.reader === first.reader).slice(0, BATCH);
+    const take: Boxed[] = [];
+    let bytes = 0;
+    for (const b of outbox) {
+      if (b.reader !== first.reader) continue;
+      bytes += byteLength(b.event);
+      if (take.length && (take.length === BATCH || bytes > BATCH_BYTES)) break;
+      take.push(b);
+    }
     return {
       batch: {
         schema: 'annoquest/events',
@@ -337,6 +346,8 @@ export function createHttpSink(
       const now = new Date().toISOString();
       for (const e of events) {
         const event = { ...e, id: newId(9), session, seq: seq++, at: e.at ?? now } as Event;
+        // An answer event holds the whole answer, and typing makes one per key: only the last one is worth sending.
+        if (event.type === 'answer') outbox = outbox.filter((b) => !(b.event.type === 'answer' && b.event.item === event.item && b.reader === who.reader));
         outbox.push({ reader: who.reader, person: who.person, event });
         lastId = event.id;
       }

@@ -170,7 +170,7 @@ export function createHttpSink(
   /** Ids of events the server finds too large, in this page load. */
   const tooLarge = new Set<string>();
   const waiting = () => outbox.filter((b) => !tooLarge.has(b.event.id));
-  const loud = () => waiting().some((b) => !QUIET.has(b.event.type));
+  const loud = () => waiting().some((b) => b.reader === who.reader && !QUIET.has(b.event.type));
   /** The reader on screen has a comment that is too long (another reader of this device cannot shorten it). */
   const ownTooLarge = () => outbox.some((b) => b.reader === who.reader && tooLarge.has(b.event.id));
   const sayTooLarge = () => {
@@ -244,7 +244,7 @@ export function createHttpSink(
   const send = async (keepalive = false) => {
     const next = nextBatch(keepalive);
     if (!next) return void sayTooLarge();
-    const wasLoud = next.batch.events.some((e) => !QUIET.has(e.type));
+    const wasLoud = next.batch.reader === who.reader && next.batch.events.some((e) => !QUIET.has(e.type));
     if (wasLoud) onState({ kind: 'saving' });
     try {
       const res = await post(next.batch, keepalive);

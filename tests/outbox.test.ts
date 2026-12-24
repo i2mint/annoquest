@@ -106,6 +106,9 @@ describe('the outbox', () => {
     await sink.flush();
     sink.identify({ reader: 'bob' });
     states.length = 0;
+    sink.push([{ type: 'beat', active: true } as never], { quiet: true });
+    await sink.flush();
+    expect(states).toEqual([]);
     sink.push([answer('A1', 'his', 1)]);
     await sink.flush();
     expect(states.map((x) => x.kind)).not.toContain('error');

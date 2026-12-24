@@ -165,15 +165,28 @@ export function createHttpSink(
       /* storage refused: the outbox lasts for this page load */
     }
   };
+  /** Halved when a post of several events is refused as too large: a proxy may take less than the server. */
+  let batchBytes = BATCH_BYTES;
   /** Ids of events the server finds too large, in this page load. */
   const tooLarge = new Set<string>();
   const waiting = () => outbox.filter((b) => !tooLarge.has(b.event.id));
   const loud = () => waiting().some((b) => !QUIET.has(b.event.type));
-  /** Say that a comment is too long to be sent, if there is one. */
+  /** The reader on screen has a comment that is too long (another reader of this device cannot shorten it). */
+  const ownTooLarge = () => outbox.some((b) => b.reader === who.reader && tooLarge.has(b.event.id));
   const sayTooLarge = () => {
-    if (!outbox.some((b) => tooLarge.has(b.event.id))) return false;
+    if (!ownTooLarge()) return false;
     onState({ kind: 'error', message: messages().tooLong });
     return true;
+  };
+
+  /** Drop the waiting comments that this reader has since edited or deleted elsewhere (in another tab, say). */
+  const dropOutdated = ({ extras, removed = [] }: Responses) => {
+    const revs = new Map(extras.map((x) => [x.id, x.rev ?? 0]));
+    const outdated = ({ reader, event }: Boxed) =>
+      reader === who.reader && event.type === 'extra' && (removed.includes(event.extra.id) || (event.extra.rev ?? 0) < (revs.get(event.extra.id) ?? 0));
+    if (!outbox.some(outdated)) return;
+    outbox = outbox.filter((b) => !outdated(b));
+    keep();
   };
 
   const retry = (state: SinkState) => {
@@ -185,12 +198,15 @@ export function createHttpSink(
 
   /** The next post: the oldest events of one reader (a link opened under two names keeps them apart). */
   const nextBatch = (keepalive: boolean): { batch: EventBatch; ids: Set<string> } | null => {
-    const [first] = waiting();
+    const most = keepalive ? Math.min(KEEPALIVE_BATCH_BYTES, batchBytes) : batchBytes;
+    let boxes = waiting();
+    // The only post there may be: what cannot go with it does not hold back the rest.
+    if (keepalive && boxes.some((b) => byteLength(b.event) <= most)) boxes = boxes.filter((b) => byteLength(b.event) <= most);
+    const [first] = boxes;
     if (!first) return null;
-    const most = keepalive ? KEEPALIVE_BATCH_BYTES : BATCH_BYTES;
     const take: Boxed[] = [];
     let bytes = 0;
-    for (const b of waiting()) {
+    for (const b of boxes) {
       if (b.reader !== first.reader) continue;
       bytes += byteLength(b.event);
       if (take.length && (take.length === BATCH || bytes > most)) break;
@@ -240,8 +256,9 @@ export function createHttpSink(
         return;
       }
       if (res.status === 404) return retry({ kind: 'waiting' }); // not registered yet: keep trying, slowly
-      if (res.status === 413 && next.ids.size === 1) {
-        tooLarge.add(next.batch.events[0]!.id);
+      if (res.status === 413) {
+        if (next.ids.size === 1) tooLarge.add(next.batch.events[0]!.id);
+        else batchBytes = Math.min(batchBytes, byteLength(next.batch.events)) / 2;
         return send(keepalive);
       }
       if (res.status >= 400 && res.status < 500) {
@@ -350,6 +367,7 @@ export function createHttpSink(
       // Every batch here is this reader's (this device's, or this signed-in user's): fold them as one.
       const one = batches.map((b) => ({ ...b, reader: who.reader, by: undefined }));
       const folded = one.length ? foldBatches(requestId, one)[0]?.responses : undefined;
+      if (folded) dropOutdated(folded);
       // Answers saved as whole documents (before the event log) still count.
       const old = legacy && typeof legacy === 'object' && 'answers' in legacy ? (legacy as Responses) : undefined;
       if (folded && old) return mergeResponses(folded, old);
@@ -371,9 +389,9 @@ export function createHttpSink(
         const event = { ...e, id: newId(9), session, seq: seq++, at: e.at ?? now } as Event;
         // An answer event holds the whole answer, and typing makes one per key: only the last one is worth sending.
         if (event.type === 'answer') outbox = outbox.filter((b) => !(b.event.type === 'answer' && b.event.item === event.item && b.reader === who.reader));
-        // A comment too large to be sent was made shorter, or deleted.
+        // A comment event too: an edit holds the whole comment, and a deletion is final.
         const comment = commentOf(event);
-        if (comment) outbox = outbox.filter((b) => !(tooLarge.has(b.event.id) && commentOf(b.event) === comment && b.reader === who.reader));
+        if (comment) outbox = outbox.filter((b) => !(commentOf(b.event) === comment && b.reader === who.reader));
         outbox.push({ reader: who.reader, person: who.person, event });
         lastId = event.id;
       }
@@ -404,7 +422,7 @@ export function createHttpSink(
     async submit(answers, name) {
       await flush();
       if (waiting().length) return { ok: false, status: 0, message: messages().submitStillSending };
-      if (outbox.length) return { ok: false, status: 0, message: messages().tooLong };
+      if (ownTooLarge()) return { ok: false, status: 0, message: messages().tooLong };
       try {
         const res = await fetch(at(`/requests/${encodeURIComponent(requestId)}/publish`), {
           method: 'POST',

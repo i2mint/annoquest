@@ -24,5 +24,6 @@ export interface Selected {
 /** The selection after the page reported `next` (null: nothing is selected any more). */
 export const select = (now: Selected | null, next: Selected | null): Selected | null => (now?.open ? { ...now, next } : next);
 
-/** The selection once the comment box is closed. */
-export const closed = (now: Selected | null): Selected | null => now?.next ?? null;
+/** The selection once the comment box is closed. `pageOf`: the page a document shows now (the reader may have followed a link). */
+export const closed = (now: Selected | null, pageOf: (doc: string) => string | undefined): Selected | null =>
+  now?.next && now.next.url === pageOf(now.next.doc) ? now.next : null;

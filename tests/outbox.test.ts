@@ -91,14 +91,53 @@ describe('the outbox', () => {
     expect(JSON.parse([...kept.values()][0]!)).toHaveLength(1);
 
     const again = sinkOf();
-    again.push([comment('x1', 'shorter')]);
-    await again.flush(); // the long one is refused, once more
-    again.push([comment('x1', 'shorter still')]);
+    again.push([comment('x1', 'shorter')]); // before the long one is refused once more
     await again.flush();
-    expect(posts.at(-1)!.events.map((e) => e.extra.comment)).toEqual(['shorter still']);
+    expect(posts.at(-1)!.events.map((e) => e.extra.comment)).toEqual(['shorter']);
     expect(states.at(-1)!.kind).toBe('sent');
     expect(kept.size).toBe(0);
     again.dispose();
+  });
+
+  it('says nothing to another reader of the device, whose submit goes on', async () => {
+    const sink = sinkOf();
+    sink.identify({ reader: 'ana' });
+    sink.push([comment('x1', HUGE)]);
+    await sink.flush();
+    sink.identify({ reader: 'bob' });
+    states.length = 0;
+    sink.push([answer('A1', 'his', 1)]);
+    await sink.flush();
+    expect(states.map((x) => x.kind)).not.toContain('error');
+    expect(await sink.submit({}, 'Bob')).not.toMatchObject({ message: en.tooLong });
+    sink.identify({ reader: 'ana' });
+    expect(await sink.submit({}, 'Ana')).toMatchObject({ ok: false, message: en.tooLong });
+    sink.dispose();
+  });
+
+  it.each([
+    ['shortened', { type: 'extra', extra: { id: 'x1', doc: 'd', target: {}, comment: 'short', at: '2026-01-02T00:00:00Z', rev: 1 } }],
+    ['deleted', { type: 'remove', extra: 'x1' }],
+  ])('drops a comment too large to be sent that was %s in another tab', async (_, event) => {
+    const sink = sinkOf();
+    sink.push([comment('x1', HUGE), comment('x2', 'waits')]);
+    const events = [{ id: 'e1', session: 's', seq: 0, at: '2026-01-02T00:00:00Z', ...event }];
+    const batches = [{ schema: 'annoquest/events', request: 'rq-1', reader: 'dev-1', device: 'dev-1', sentAt: '2026-01-02T00:00:00Z', events }];
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ batches }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await sink.mine();
+    expect(JSON.parse([...kept.values()][0]!).map((b: any) => b.event.extra.id)).toEqual(['x2']);
+    sink.dispose();
+  });
+
+  it('sends less at once when a proxy takes less than the server', async () => {
+    const [server, tries] = [fetch, [] as number[]];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => (tries.push(1), String(init.body).length > 100_000 ? new Response('', { status: 413 }) : server(url, init)));
+    const sink = sinkOf();
+    for (let i = 0; i < 12; i++) sink.push([answer(`A${i}`, 'x'.repeat(30_000), i)]);
+    await sink.flush();
+    expect(sent()).toEqual(Array.from({ length: 12 }, (_, i) => `A${i}`));
+    expect(tries.length).toBeLessThan(10);
+    sink.dispose();
   });
 
   it('forgets a comment too large to be sent once it is deleted, or an answer once it is changed', async () => {
@@ -110,6 +149,15 @@ describe('the outbox', () => {
     await sink.flush();
     expect(sent()).toEqual(['x1', 'A1']);
     expect(states.at(-1)!.kind).toBe('sent');
+    sink.dispose();
+  });
+
+  it('posts what fits when the page is hidden, though a larger comment waits before it', async () => {
+    const sink = sinkOf();
+    sink.push([comment('x1', 'x'.repeat(70_000)), answer('A1', 'small', 1)]);
+    dispatchEvent(new Event('pagehide'));
+    expect(posts.map((p) => [p.keepalive, p.events.map((e) => e.item)])).toEqual([[true, ['A1']]]);
+    await vi.waitFor(() => expect(sent()).toEqual(['A1', 'x1']));
     sink.dispose();
   });
 

@@ -188,7 +188,7 @@ function Guide({ request, sink, tracker }: { request: Request; sink: HttpSink | 
   }, [view, current]);
 
   const selectionBox = request.allowExtra && selection && (freeform || view !== 'intro') && (
-    <SelectionBox selection={selection} onOpen={() => setSelection((now) => now && { ...now, open: true })} onDone={() => setSelection(closed)} />
+    <SelectionBox selection={selection} onOpen={() => setSelection((now) => now && { ...now, open: true })} onDone={() => setSelection((now) => closed(now, (doc) => useViewer.getState().pages[doc]?.url))} />
   );
   return (
     <div className={`layout${freeform ? ' freeform' : ''}`}>
